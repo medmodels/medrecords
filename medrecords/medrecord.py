@@ -74,7 +74,7 @@ class MedRecord:
             graphrecord (GraphRecord): The GraphRecord to wrap.
 
         Returns:
-            MedRecord: A MedRecord holding the contents of the GraphRecord.
+            MedRecord: A MedRecord wrapping the GraphRecord.
         """
         instance = cls()
         instance._graphrecord = graphrecord
@@ -110,10 +110,10 @@ class MedRecord:
 
     @property
     def graphrecord(self) -> GraphRecord:
-        """The GraphRecord the MedRecord holds.
+        """The GraphRecord underlying the MedRecord.
 
         Returns:
-            GraphRecord: The GraphRecord holding the contents of the MedRecord.
+            GraphRecord: The underlying GraphRecord.
         """
         return self._graphrecord
 
@@ -326,7 +326,7 @@ class MedRecord:
             node_indices (MultipleNodeSelection): The nodes to keep.
 
         Returns:
-            MedRecord: A MedRecord holding only those nodes.
+            MedRecord: A MedRecord with only those nodes.
         """
         return MedRecord.from_graphrecord(self._graphrecord.keep_nodes(node_indices))
 
@@ -337,7 +337,7 @@ class MedRecord:
             edge_indices (MultipleEdgeSelection): The edges to keep.
 
         Returns:
-            MedRecord: A MedRecord holding only those edges.
+            MedRecord: A MedRecord with only those edges.
         """
         return MedRecord.from_graphrecord(self._graphrecord.keep_edges(edge_indices))
 
@@ -348,7 +348,7 @@ class MedRecord:
             group_indices (MultipleGroupSelection): The groups to keep.
 
         Returns:
-            MedRecord: A MedRecord holding only those groups.
+            MedRecord: A MedRecord with only those groups.
         """
         return MedRecord.from_graphrecord(self._graphrecord.keep_groups(group_indices))
 
@@ -359,20 +359,20 @@ class MedRecord:
             other (MedRecord): The MedRecord to intersect with.
 
         Returns:
-            MedRecord: A MedRecord holding the shared nodes, edges and groups.
+            MedRecord: A MedRecord with the shared nodes, edges and groups.
         """
         return MedRecord.from_graphrecord(
             self._graphrecord.intersect(other._graphrecord)
         )
 
     def difference(self, other: MedRecord) -> MedRecord:
-        """Removes everything the other MedRecord also holds.
+        """Removes everything that is also in the other MedRecord.
 
         Args:
             other (MedRecord): The MedRecord to subtract.
 
         Returns:
-            MedRecord: A MedRecord holding what only this one held.
+            MedRecord: A MedRecord with what is only in this one.
         """
         return MedRecord.from_graphrecord(
             self._graphrecord.difference(other._graphrecord)
@@ -389,7 +389,7 @@ class MedRecord:
                 resolved. Defaults to OnConflict.Raise.
 
         Returns:
-            MedRecord: A MedRecord holding both.
+            MedRecord: The merged MedRecord.
         """
         return MedRecord.from_graphrecord(
             self._graphrecord.merge(other._graphrecord, on_conflict)
@@ -637,7 +637,7 @@ class MedRecord:
         """Reclaims the space that removed nodes and edges still occupy.
 
         Returns:
-            MedRecord: A MedRecord holding the same contents, compacted.
+            MedRecord: The compacted MedRecord.
         """
         return MedRecord.from_graphrecord(self._graphrecord.compact())
 
@@ -666,7 +666,7 @@ class MedRecord:
         return self._graphrecord.group_count()
 
     def contains_node(self, node_index: NodeIndex) -> bool:
-        """Checks whether the MedRecord holds a node with the given index.
+        """Checks whether the MedRecord contains a node with the given index.
 
         Args:
             node_index (NodeIndex): The index to look for.
@@ -677,7 +677,7 @@ class MedRecord:
         return self._graphrecord.contains_node(node_index)
 
     def contains_edge(self, edge_index: EdgeIndex) -> bool:
-        """Checks whether the MedRecord holds an edge with the given index.
+        """Checks whether the MedRecord contains an edge with the given index.
 
         Args:
             edge_index (EdgeIndex): The index to look for.
@@ -688,7 +688,7 @@ class MedRecord:
         return self._graphrecord.contains_edge(edge_index)
 
     def contains_group(self, group_index: GroupIndex) -> bool:
-        """Checks whether the MedRecord holds a group with the given index.
+        """Checks whether the MedRecord contains a group with the given index.
 
         Args:
             group_index (GroupIndex): The index to look for.
@@ -767,7 +767,7 @@ class MedRecord:
             node_index (NodeIndex): The index of the node to view.
 
         Returns:
-            NodeView: A view of the node as this MedRecord holds it.
+            NodeView: A view of the node.
         """
         return self._graphrecord.node(node_index)
 
@@ -778,7 +778,7 @@ class MedRecord:
             edge_index (EdgeIndex): The index of the edge to view.
 
         Returns:
-            EdgeView: A view of the edge as this MedRecord holds it.
+            EdgeView: A view of the edge.
         """
         return self._graphrecord.edge(edge_index)
 
@@ -789,7 +789,7 @@ class MedRecord:
             group_index (GroupIndex): The index of the group to view.
 
         Returns:
-            GroupView: A view of the group as this MedRecord holds it.
+            GroupView: A view of the group.
         """
         return self._graphrecord.group(group_index)
 
@@ -800,7 +800,7 @@ class MedRecord:
             writer (Writer[T]): The writer to export through.
 
         Returns:
-            T: What the writer handed back.
+            T: The result of the writer.
         """
         return self._graphrecord.export(writer)
 
@@ -877,8 +877,8 @@ class MedRecord:
             other (object): The object to compare against.
 
         Returns:
-            bool: True if both hold the same nodes, edges and groups, otherwise
-                False.
+            bool: True if both contain the same nodes, edges and groups,
+                otherwise False.
         """
         if not isinstance(other, MedRecord):
             return NotImplemented
@@ -889,7 +889,7 @@ class MedRecord:
         """Copies the MedRecord.
 
         Returns:
-            MedRecord: A MedRecord holding the same contents.
+            MedRecord: A copy of the MedRecord.
         """
         return MedRecord.from_graphrecord(self._graphrecord.__copy__())
 
@@ -900,7 +900,7 @@ class MedRecord:
             memo (Optional[Dict[int, object]]): The objects copied so far.
 
         Returns:
-            MedRecord: A MedRecord holding the same contents.
+            MedRecord: A deep copy of the MedRecord.
         """
         return MedRecord.from_graphrecord(self._graphrecord.__deepcopy__(memo))
 

@@ -1,37 +1,148 @@
 import json
-import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Union
+from typing import (
+    Dict,
+    ItemsView,
+    Iterator,
+    KeysView,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    ValuesView,
+)
 
 from graphrecords import Value
 
-from medrecords.evaluation.analytic import (
-    Arrangement,
-    Assessment,
-    Bins,
-    Counts,
-    Detail,
-    Distribution,
-    Histogram,
-    Measurement,
-    Plot,
-    Scale,
-    Scatter,
-    Table,
-    Unit,
-)
+from medrecords.evaluation.analytic import Analytic, Detail
 from medrecords.evaluation.entry import (
-    AnalyticEntry,
-    DerivationEntry,
+    Entry,
     Failure,
-    GroupEntry,
-    KeyedAnalyticEntry,
-    KeyedGroupEntry,
     KeyedResult,
+    KeyedResults,
     Layout,
+    NotComputed,
+    ResultEntry,
+    ResultRecord,
+    SectionEntry,
+    StepRecord,
+    StepRun,
 )
 from medrecords.evaluation.report import Report
+from medrecords.evaluation.step import Step
+from medrecords.evaluation.values._json import Json
+from medrecords.evaluation.values.axis import ReferenceDiagonal
+from medrecords.evaluation.values.chart import Arrangement
+from medrecords.evaluation.values.measurement import Measurement
+from medrecords.evaluation.values.plot import Plot
+from medrecords.evaluation.values.table import Table
+from medrecords.medrecord import MedRecord
+
+
+class Tally:
+    def __init__(self, counts: Mapping[str, int]) -> None:
+        self._counts = dict(counts)
+
+    def __getitem__(self, key: str, /) -> int:
+        return self._counts[key]
+
+    def get(self, key: str, /) -> Optional[int]:
+        return self._counts.get(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._counts)
+
+    def __len__(self) -> int:
+        return len(self._counts)
+
+    def __contains__(self, key: object, /) -> bool:
+        return key in self._counts
+
+    def keys(self) -> KeysView[str]:
+        return self._counts.keys()
+
+    def values(self) -> ValuesView[int]:
+        return self._counts.values()
+
+    def items(self) -> ItemsView[str, int]:
+        return self._counts.items()
+
+
+def create_patients() -> MedRecord:
+    return MedRecord().add_nodes_in_group(
+        [
+            ("lorem", {"sex": "f", "ward": "North"}),
+            ("ipsum", {"sex": "m", "ward": "North"}),
+            ("dolor", {"sex": "f", "ward": "South"}),
+        ],
+        "Patient",
+    )
+
+
+class Add(Analytic[int, int]):
+    def __init__(self, amount: int) -> None:
+        self._amount = amount
+
+    def compute(self, value: int, /) -> int:
+        return value + self._amount
+
+    def parameters(self) -> Mapping[str, Detail]:
+        return {"amount": self._amount}
+
+
+class Total(Analytic[Sequence[int], int]):
+    def compute(self, value: Sequence[int], /) -> int:
+        return sum(value)
+
+
+class Halves(Analytic[Sequence[int], Mapping[str, Sequence[int]]]):
+    def compute(self, value: Sequence[int], /) -> Mapping[str, Sequence[int]]:
+        middle = len(value) // 2
+
+        return {"low": value[:middle], "high": value[middle:]}
+
+
+class Ratio(Analytic[Tuple[float, float], float]):
+    def compute(self, value: Tuple[float, float], /) -> float:
+        part, whole = value
+
+        return part / whole
+
+
+class Raises(Analytic[object, int]):
+    def compute(self, value: object, /) -> int:
+        msg = "sit"
+        raise ValueError(msg)
+
+
+class TotalBelow(Analytic[Sequence[int], int]):
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+
+    def compute(self, value: Sequence[int], /) -> int:
+        total = sum(value)
+
+        if total >= self._limit:
+            msg = f"{total} is not below {self._limit}"
+            raise ValueError(msg)
+
+        return total
+
+
+class Undescribed(Analytic[int, int]):
+    def compute(self, value: int, /) -> int:
+        return value
+
+    def parameters(self) -> Mapping[str, Detail]:
+        msg = "amet"
+        raise RuntimeError(msg)
+
+
+def create_targets(*steps: Step[object]) -> Dict[Step[object], str]:
+    return dict.fromkeys(steps, "the step")
 
 
 def create_plot() -> Plot:
@@ -55,313 +166,192 @@ def create_details() -> Dict[str, Detail]:
     }
 
 
-def create_analytic_entry(
-    name: Value = "amet",
-    *,
-    result: Union[
-        str,
-        float,
-        datetime,
-        timedelta,
-        Table,
-        Plot,
-        Measurement,
-        Assessment,
-        Distribution,
-        Histogram,
-        Counts,
-        Scatter,
-        Failure,
+def create_steps() -> List[StepRecord]:
+    return [
+        StepRecord(
+            "lorem.Draw", {"seed": 7}, [], [StepRun((), timedelta(seconds=1), None)]
+        ),
+        StepRecord(
+            "lorem.Count",
+            {},
+            [0],
+            [
+                StepRun(("real",), timedelta(seconds=0.5), None),
+                StepRun(("synthetic",), timedelta(seconds=0.25), create_failure()),
+            ],
+        ),
+    ]
+
+
+def create_result_record() -> ResultRecord:
+    return ResultRecord(("dolor", "amet"), "Amet", "Lorem ipsum.", [0], 15)
+
+
+def create_keyed_record() -> ResultRecord:
+    return ResultRecord(
+        ("dolor", "by cohort"),
+        "By cohort",
         None,
-    ] = 1,
-    description: Optional[str] = None,
-    parameters: Optional[Mapping[str, Detail]] = None,
-) -> AnalyticEntry:
-    return AnalyticEntry(
-        name, "Amet", description, parameters or {}, timedelta(seconds=0.5), result
+        [1],
+        KeyedResults(
+            [
+                KeyedResult("real", 3),
+                KeyedResult("synthetic", NotComputed(1, ("synthetic",))),
+            ],
+            grouped=True,
+        ),
+        arrangement=Arrangement.Panels,
+        rows=5,
     )
 
 
-def create_derivation_entry() -> DerivationEntry:
-    return DerivationEntry({"node": "lorem"}, {"kept": 1}, timedelta(seconds=1), None)
+def create_result_entry() -> ResultEntry:
+    return ResultEntry(create_result_record())
 
 
-def create_group_entry() -> GroupEntry:
-    return GroupEntry(
-        "sit",
-        "sit",
-        "adipiscing",
-        create_derivation_entry(),
+def create_keyed_entry() -> ResultEntry:
+    return ResultEntry(create_keyed_record())
+
+
+def create_section_entry() -> SectionEntry:
+    count = ResultRecord(
+        ("dolor", "concepts", "count"),
+        "count",
+        None,
+        [0],
+        KeyedResults([KeyedResult(5491, 2), KeyedResult(5492, 4)]),
+    )
+
+    return SectionEntry(
+        "dolor",
+        "Dolor",
+        "Sit amet.",
         [
-            create_analytic_entry(),
-            GroupEntry(
-                "elit",
-                "elit",
+            create_result_entry(),
+            create_keyed_entry(),
+            SectionEntry(
+                "concepts",
+                "Concepts",
                 None,
-                None,
-                [create_analytic_entry("consectetur", result="dolor")],
+                [
+                    SectionEntry(
+                        5491, "Appendectomy", None, [ResultEntry(count, [5491])]
+                    ),
+                    SectionEntry(5492, "5492", None, [ResultEntry(count, [5492])]),
+                ],
+                layout=Layout.Appendix,
+                by_key=True,
             ),
         ],
     )
 
 
-def create_keyed_result(
-    key: Union[str, int, datetime] = "real",
-    *,
-    result: Union[int, Distribution, Histogram, Counts, Table, Failure] = 1,
-) -> KeyedResult:
-    return KeyedResult(key, timedelta(seconds=0.25), result)
+def create_result_records(entries: Sequence[Entry]) -> List[ResultRecord]:
+    records: List[ResultRecord] = []
 
+    for entry in entries:
+        if isinstance(entry, SectionEntry):
+            inside = create_result_records(entry.entries)
+            records.extend(
+                record
+                for record in inside
+                if not any(record is known for known in records)
+            )
+        elif not any(entry.record is known for known in records):
+            records.append(entry.record)
 
-def create_keyed_analytic_entry(
-    name: Union[str, int] = "amet",
-    *,
-    results: Optional[List[KeyedResult]] = None,
-) -> KeyedAnalyticEntry:
-    if results is None:
-        results = [create_keyed_result(), create_keyed_result("synthetic", result=2)]
-
-    return KeyedAnalyticEntry(name, "Amet", None, {"limit": 3}, results)
-
-
-def create_keyed_group_entry() -> KeyedGroupEntry:
-    return KeyedGroupEntry(
-        "sit",
-        "sit",
-        "adipiscing",
-        {
-            "real": create_derivation_entry(),
-            "synthetic": DerivationEntry({}, {}, timedelta(), create_failure()),
-        },
-        [
-            create_keyed_analytic_entry(),
-            KeyedGroupEntry(
-                "elit",
-                "elit",
-                None,
-                {},
-                [create_keyed_analytic_entry("consectetur")],
-            ),
-        ],
-    )
+    return records
 
 
 def create_report() -> Report:
+    entries: List[Entry] = [
+        ResultEntry(
+            ResultRecord(
+                ("table",), "table", None, [], Table(["a"], [[1], [2], [3]]), rows=2
+            )
+        ),
+        create_section_entry(),
+    ]
+
     return Report(
         "lorem",
-        None,
-        [
-            create_analytic_entry(),
-            create_group_entry(),
-            GroupEntry(
-                "across",
-                "across",
-                None,
-                create_derivation_entry(),
-                [create_keyed_analytic_entry(), create_keyed_group_entry()],
-            ),
-        ],
+        "Ipsum dolor.",
+        entries,
+        create_result_records(entries),
+        create_steps(),
         datetime(2026, 9, 2, 10, 0, tzinfo=timezone.utc),
         timedelta(seconds=2),
+        version="0.4.0",
+        kind="Sample report",
+        parameters={"seed": 7, "records": ["real", "synthetic"]},
+        keys=["real", "synthetic"],
     )
+
+
+def create_result_at(holder: Union[Report, SectionEntry], *path: Value) -> ResultEntry:
+    entry = holder.entry(*path)
+
+    assert isinstance(entry, ResultEntry)
+
+    return entry
+
+
+def create_keyed_results(entry: ResultEntry) -> List[KeyedResult]:
+    result = entry.result
+
+    assert isinstance(result, KeyedResults)
+
+    return result.results
 
 
 def write_json(directory: str, content: object) -> Path:
     path = Path(directory) / "report.json"
-    path.write_text(json.dumps(content))
+    path.write_text(json.dumps(content), encoding="utf-8")
 
     return path
 
 
-def create_rich_report() -> Report:
-    rows: List[List[Union[str, int, float, bool, datetime, timedelta, None]]] = [
-        ["sed", 1, 1.5, True, None],
-        [
-            datetime(2026, 9, 2, tzinfo=timezone.utc),
-            timedelta(seconds=1.5),
-            math.inf,
-            -math.inf,
-            "do",
-        ],
-    ]
-    return Report(
-        "lorem",
-        None,
-        [
-            create_analytic_entry("string", result="sed"),
-            create_analytic_entry("integer", result=1),
-            create_analytic_entry("float", result=1.5),
-            create_analytic_entry("boolean", result=True),
-            create_analytic_entry("null", result=None),
-            create_analytic_entry(
-                "datetime", result=datetime(2026, 9, 2, tzinfo=timezone.utc)
-            ),
-            create_analytic_entry("timedelta", result=timedelta(seconds=1.5)),
-            create_analytic_entry("infinity", result=math.inf),
-            create_analytic_entry(
-                "table",
-                result=Table(["a", "b", "c", "d", "e"], rows),
-                description="sed",
-            ),
-            create_analytic_entry("failure", result=create_failure()),
-            GroupEntry(
-                "failed",
-                "failed",
-                None,
-                DerivationEntry({}, {}, timedelta(seconds=1), create_failure()),
-                [],
-            ),
-            create_group_entry(),
-            create_analytic_entry("plot", result=create_plot()),
-            create_analytic_entry(
-                "measurement",
-                result=Measurement(0.87, lower=0.82, upper=0.91, p_value=0.003),
-            ),
-            create_analytic_entry(
-                "assessment", result=Assessment(3, "at least 5", passed=False)
-            ),
-            create_analytic_entry(
-                "distribution", result=Distribution([4, 1, 3, 2, 10])
-            ),
-            create_analytic_entry(
-                "parameterized", result=1, parameters=create_details()
-            ),
-            GroupEntry(
-                "detailed",
-                "detailed",
-                None,
-                DerivationEntry(
-                    create_details(), {"kept": [1, 2]}, timedelta(seconds=1), None
-                ),
-                [],
-            ),
-            create_analytic_entry("bare", result=Measurement(1.0)),
-            create_analytic_entry(
-                "dated",
-                result=Assessment(
-                    datetime(2026, 9, 2, tzinfo=timezone.utc),
-                    "after 2026",
-                    passed=True,
-                ),
-            ),
-            create_analytic_entry(2023, result=1),
-            create_keyed_analytic_entry(
-                "shared",
-                results=[
-                    create_keyed_result(result=Distribution([1, 2, 3])),
-                    create_keyed_result(
-                        datetime(2026, 9, 2, tzinfo=timezone.utc),
-                        result=Distribution([8, 9]),
-                    ),
-                ],
-            ),
-            create_keyed_analytic_entry(
-                "unshared",
-                results=[
-                    create_keyed_result(result=Distribution([1, 2])),
-                    create_keyed_result("synthetic", result=create_failure()),
-                ],
-            ),
-            create_keyed_group_entry(),
-            create_analytic_entry(
-                "histogram",
-                result=Histogram.from_values([4, 1, 3, 2, 10], [0.0, 5.0, 10.0]),
-            ),
-            create_analytic_entry(
-                "counts",
-                result=Counts(
-                    {"sit": 2, datetime(2026, 9, 2, tzinfo=timezone.utc): 1}, 4
-                ),
-            ),
-            create_analytic_entry("empty", result=Histogram([0.0, 1.0], [0])),
-            create_analytic_entry(
-                "outside",
-                result=Histogram([0.0, 1.0], [3], below_count=1, above_count=2),
-            ),
-            create_analytic_entry(
-                "shares",
-                result=Table(
-                    ["value", "share"],
-                    [["sit", 0.75]],
-                    units={"share": Unit.Share},
-                ),
-            ),
-            create_analytic_entry(
-                "share", result=Measurement(0.5, lower=0.4, unit=Unit.Share)
-            ),
-            create_analytic_entry(
-                "complete",
-                result=Assessment(
-                    0.75, "at least 50.0%", passed=True, unit=Unit.Points
-                ),
-            ),
-            create_analytic_entry(
-                "scatter",
-                result=Scatter(
-                    [(0.1, 0.2), (0.5, 0.4)],
-                    x_label="share of real patients",
-                    y_label="share of synthetic patients",
-                    x_scale=Scale.Logarithmic,
-                    labels={1: "lorem"},
-                    diagonal=True,
-                ),
-            ),
-            create_analytic_entry(
-                "paths",
-                result=Table(
-                    ["entry", "value"], [[("sit", 2024), 1], [("across",), None]]
-                ),
-            ),
-            create_analytic_entry(
-                "labelled",
-                result=Histogram.from_values(
-                    [2.0, 20.0],
-                    [1.0, 10.0, 100.0],
-                    scale=Scale.Logarithmic,
-                    value_label="dose in mg",
-                    count_label="prescriptions",
-                    arrangement=Arrangement.Panels,
-                ),
-            ),
-            create_analytic_entry(
-                "binned",
-                result=Distribution(
-                    [1.0, 20.0, 300.0],
-                    bins=Bins(count=3, scale=Scale.Logarithmic, outside_share=0.0),
-                    value_label="days",
-                    count_label="intervals",
-                    arrangement=Arrangement.Overlay,
-                ),
-            ),
-            create_analytic_entry(
-                "categories",
-                result=Counts(
-                    {"sit": 2},
-                    3,
-                    value_label="diagnosis",
-                    count_label="patients",
-                    remainder_label="less frequent values",
-                    arrangement=Arrangement.Overlay,
-                ),
-            ),
-            GroupEntry(
-                "inline",
-                "Inline",
-                None,
-                None,
-                [create_analytic_entry()],
-                layout=Layout.Inline,
-            ),
-            KeyedGroupEntry(
-                "appendix",
-                "Appendix",
-                None,
-                {},
-                [create_keyed_analytic_entry()],
-                layout=Layout.Appendix,
-            ),
-        ],
-        datetime(2026, 9, 2, 10, 0, tzinfo=timezone.utc),
-        timedelta(seconds=2),
-        parameters={"seed": 7, "records": ["real", "synthetic"]},
-    )
+SINCE = datetime(2026, 9, 2, tzinfo=timezone.utc)
+SINCE_DOCUMENT: Dict[str, Json] = {
+    "kind": "datetime",
+    "year": 2026,
+    "month": 9,
+    "day": 2,
+    "hour": 0,
+    "minute": 0,
+    "second": 0,
+    "microsecond": 0,
+    "offset": 0,
+}
+INFINITY_DOCUMENT: Dict[str, Json] = {"kind": "float", "value": "inf"}
+
+
+def create_reference_diagonal() -> ReferenceDiagonal:
+    return ReferenceDiagonal(label="lorem", band=[(0, 0, 0.5), (1, 0.5, 1)])
+
+
+def create_measurement_document() -> Dict[str, Json]:
+    measurement = Measurement.from_proportion(1, 4)
+
+    return {
+        "kind": "measurement",
+        "value": 0.25,
+        "lower": measurement.lower,
+        "upper": measurement.upper,
+        "p_value": None,
+        "unit": "share",
+        "count": 1,
+        "total": 4,
+        "confidence": 0.95,
+    }
+
+
+def create_reference_value_document() -> Dict[str, Json]:
+    return {"value": 0.5, "label": "lorem", "band": [0.25, 0.75]}
+
+
+def create_reference_diagonal_document() -> Dict[str, Json]:
+    return {
+        "label": "lorem",
+        "band": [[0.0, 0.0, 0.5], [1.0, 0.5, 1.0]],
+    }

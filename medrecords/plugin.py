@@ -42,16 +42,15 @@ class Plugin(GraphRecordPlugin):
     """Base class for MedRecord plugins.
 
     Every hook is optional: a MedRecord calls a hook only when the plugin defines
-    it. A ``pre_`` hook returns what the MedRecord applies in place of the change
-    it received: ``None`` keeps that change, a change or a list of changes replaces
+    it. A ``pre_`` hook returns what the MedRecord applies instead of the change
+    it received: ``None`` keeps the change, a change or a list of changes replaces
     it, and an empty list drops it. ``initialize`` and ``finalize`` return changes
     the same way, but receive no change, so ``None`` means no changes. A ``post_``
-    hook observes the MedRecords before and after the applied changes together
-    with the change that was applied and must return ``None``. The two MedRecords
-    bracket every change applied in the call, not only the change the hook
-    received. The hooks are declared for type checkers only, which keeps a plugin
-    free of the hooks it does not implement and keeps a MedRecord from building
-    payloads nobody reads.
+    hook receives the MedRecord before and after the changes together with the
+    change that was applied, and returns ``None``. The two MedRecords differ by
+    every change applied in the call, not only by the change the hook received.
+    The hooks are declared for type checkers only, so a plugin defines just the
+    hooks it uses.
     """
 
     def _bridge(self) -> GraphRecordPluginBridge:
@@ -66,14 +65,13 @@ class Plugin(GraphRecordPlugin):
     def from_graphrecord_plugin(cls, plugin: GraphRecordPlugin) -> Plugin:
         """Wraps an existing GraphRecord plugin into a MedRecord plugin.
 
-        The wrapped plugin keeps receiving GraphRecords in its hooks, as it is
-        written against.
+        The hooks of the wrapped plugin still receive GraphRecords.
 
         Args:
             plugin (GraphRecordPlugin): The GraphRecord plugin to wrap.
 
         Returns:
-            Plugin: A MedRecord plugin holding the GraphRecord plugin.
+            Plugin: A MedRecord plugin wrapping the GraphRecord plugin.
         """
         return _PluginAdapter(plugin)
 
@@ -717,8 +715,8 @@ class Plugin(GraphRecordPlugin):
 class _PluginAdapter(Plugin):
     """A MedRecord plugin around an existing GraphRecord plugin.
 
-    Attaching the adapter attaches the GraphRecord plugin as it is, so its hooks
-    keep receiving GraphRecords.
+    Attaching the adapter attaches the GraphRecord plugin itself, so its hooks
+    still receive GraphRecords.
     """
 
     _plugin: GraphRecordPlugin
@@ -741,21 +739,21 @@ class _PluginAdapter(Plugin):
 
 
 class _PluginBridge(GraphRecordPluginBridge):
-    """The bridge that hands the hooks of a MedRecord plugin MedRecords.
+    """Bridge that passes MedRecords to the hooks of a MedRecord plugin.
 
     Every hook a GraphRecord calls receives its records through _record, so
-    overriding it is all it takes to hand the hooks MedRecords.
+    overriding _record is enough to pass MedRecords to the hooks.
     """
 
     @staticmethod
     def _record(py_record: PyGraphRecord) -> MedRecord:
-        """Converts a py_record a GraphRecord passed to a hook.
+        """Converts a record a GraphRecord passes to a hook into a MedRecord.
 
         Args:
-            py_record (PyGraphRecord): The py_record to convert.
+            py_record (PyGraphRecord): The record to convert.
 
         Returns:
-            MedRecord: The converted py_record.
+            MedRecord: The record as a MedRecord.
         """
         from medrecords.medrecord import MedRecord
 

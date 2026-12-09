@@ -224,12 +224,12 @@ Example:
 
 When writing type definitions in argument docstrings, avoid placing line breaks inside the type annotations. For instance, complex types like `(Union[str, List[str], Dict[str, Any]])` should appear on a single line without splitting across lines. This ensures the type definition remains clear and avoids parsing issues.
 
-If a type definition exceeds the maximum line length limit, deactivate the line length rule for that doctstring using [`# noqa: W505`](https://docs.astral.sh/ruff/rules/line-too-long/#error-suppression) after the closing `"""`. This keeps the type annotation intact while preventing the linter from flagging the long line as an error.
+If a type definition exceeds the maximum line length limit, deactivate the line length rule for that docstring using [`# noqa: W505`](https://docs.astral.sh/ruff/rules/line-too-long/#error-suppression) after the closing `"""`. This keeps the type annotation intact while preventing the linter from flagging the long line as an error.
 :::
 
 :::{admonition} No Boolean Argument Types
 :class: note
-Avoid using booleans as function arguments due to the "boolean trap". Booleans reduce code clarity, as `True` or `False` doesn't explain meaning. They also limit future flexibility — if more than two options are needed, changing the argument type can cause breaking changes. Instead, use an enum or a more descriptive type for better clarity and flexibility.
+Avoid using booleans as function arguments due to the "boolean trap". Booleans reduce code clarity, as `True` or `False` doesn't explain meaning. They also limit future flexibility: if more than two options are needed, changing the argument type can cause breaking changes. Instead, use an enum or a more descriptive type for better clarity and flexibility.
 
 For more information, you can refer to [Adam Johnson's article](https://adamj.eu/tech/2021/07/10/python-type-hints-how-to-avoid-the-boolean-trap/) which discusses this in detail and provides examples of how to avoid the boolean trap.
 :::
@@ -257,7 +257,7 @@ Don't add a `Returns` section when the function has no return value (`def fun() 
 ### Examples
 
 Provide examples under the `Examples` section by using Sphinx's `.. code-block::` directive within the docstrings.
-You need to decalare two `.. code-block` sections per example. The first one to shows the executed python code. The second one shows the output.
+You need to declare two `.. code-block` sections per example. The first one shows the executed python code. The second one shows the output.
 
 1. Execute block
 

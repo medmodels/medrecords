@@ -68,7 +68,11 @@ build-backend = "setuptools.build_meta"
 include = ["medrecords*"]
 
 [tool.setuptools.package-data]
-"medrecords.evaluation" = ["template/*", "template/packages/**/*"]
+"medrecords.evaluation.document" = [
+    "template/*",
+    "template/charts/*",
+    "template/packages/**/*",
+]
 
 [tool.ruff]
 exclude = [

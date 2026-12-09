@@ -74,7 +74,7 @@ The User Guide is your go-to resource for mastering MedRecords and quickly learn
 :::{grid-item-card} {material-outlined}`troubleshoot;1.5em;sd-mr-1` API Reference
 :link-type: doc
 
-The API reference provides detailed information on all MedRecords functionalities and technical interfaces, serving as a quick lookup resource.
+The API reference provides detailed information on all MedRecords functionalities and technical interfaces. Reach for it whenever you need a quick lookup.
 
 +++
 [Learn more »](./api/index.md)

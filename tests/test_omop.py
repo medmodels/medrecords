@@ -387,12 +387,12 @@ class TestOmopPlugin(unittest.TestCase):
 
             medrecord = MedRecord().add_group("OMOP_CONCEPT")
 
-            with pytest.raises(ValueError, match="already holds"):
+            with pytest.raises(ValueError, match="already contains"):
                 medrecord.add_plugin("omop", OmopPlugin(folder))
 
             attached = _create_medrecord(folder)
 
-            with pytest.raises(ValueError, match="already holds"):
+            with pytest.raises(ValueError, match="already contains"):
                 attached.add_plugin("second", OmopPlugin(folder))
 
     def test_pre_add_nodes_in_group(self) -> None:

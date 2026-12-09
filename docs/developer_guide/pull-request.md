@@ -1,11 +1,11 @@
 # Creating a Pull Request
 
-Once you've made your changes to the MedRecords codebase and are ready to share them, you'll submit a pull request (PR). Here's a guide to walk you through the process:
+Once you've made your changes to the MedRecords codebase and are ready to share them, you'll submit a pull request (PR). Here's how it goes:
 
 **1. Push your Local Branch:**
 
 - Commit your changes locally using clear and concise commit messages following the Conventional Commits standard guideline ([https://www.conventionalcommits.org/en/v1.0.0/](https://www.conventionalcommits.org/en/v1.0.0/)).
-- This standard encourages using a specific format for commit messages that categorizes your changes. Here's the breakdown:
+- This standard encourages using a specific format for commit messages that categorizes your changes. It works like this:
   - **Type:** Start your message stating the PR's type like `feat`, `fix`, `refactor`, `docs`, etc. We use the following types in this project:
     - `build`: Changes related to build infrastructure or tools.
     - `chore`: Changes that don't directly affect functionality, like updating dependencies or formatting.
