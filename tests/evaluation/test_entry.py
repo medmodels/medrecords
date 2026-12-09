@@ -1,47 +1,49 @@
 import json
-import math
 import re
 import unittest
 from datetime import timedelta
 
 import pytest
 
-from medrecords.evaluation._json import JsonObject
-from medrecords.evaluation.analytic import (
-    Assessment,
-    Bins,
-    Distribution,
-    Measurement,
-    Scale,
-    Table,
-    Unit,
-)
 from medrecords.evaluation.entry import (
-    AnalyticEntry,
-    DerivationEntry,
     Failure,
-    GroupEntry,
-    KeyedAnalyticEntry,
-    KeyedGroupEntry,
     KeyedResult,
+    KeyedResults,
     Layout,
+    NoResultError,
+    NotComputed,
+    ResultEntry,
+    ResultRecord,
+    SectionEntry,
+    StepRecord,
+    StepRun,
 )
+from medrecords.evaluation.query.grouped import GroupedValue
+from medrecords.evaluation.values._json import JsonObject
+from medrecords.evaluation.values.chart import Arrangement
+from medrecords.evaluation.values.measurement import Measurement
+from medrecords.evaluation.values.reference import Reference
+from medrecords.evaluation.values.table import Table
+from medrecords.evaluation.values.text import Text
 
 from ._fixtures import (
-    create_analytic_entry,
-    create_derivation_entry,
+    SINCE,
+    SINCE_DOCUMENT,
     create_failure,
-    create_group_entry,
-    create_keyed_analytic_entry,
-    create_keyed_group_entry,
-    create_keyed_result,
-    create_report,
-    create_rich_report,
+    create_keyed_entry,
+    create_keyed_record,
+    create_measurement_document,
+    create_result_at,
+    create_result_entry,
+    create_result_record,
+    create_result_records,
+    create_section_entry,
+    create_steps,
 )
 
 
 def create_object(content: object) -> JsonObject:
-    return JsonObject(json.loads(json.dumps(content)), "sit")
+    return JsonObject(json.loads(json.dumps(content)), "report")
 
 
 class TestFailure(unittest.TestCase):
@@ -86,589 +88,673 @@ class TestFailure(unittest.TestCase):
         assert repr(create_failure()) == "Failure(builtins.ValueError: sit)"
 
 
-class TestDerivationEntry(unittest.TestCase):
+class TestNotComputed(unittest.TestCase):
     def test_init(self) -> None:
-        entry = DerivationEntry(
-            {"node": "lorem"}, {"kept": 1}, timedelta(seconds=1), create_failure()
-        )
-
-        assert entry.parameters == {"node": "lorem"}
-        assert entry.summary == {"kept": 1}
-        assert entry.duration == timedelta(seconds=1)
-        assert entry.failure == create_failure()
-
-        entry.parameters.clear()
-        entry.summary.clear()
-
-        assert entry.parameters == {"node": "lorem"}
-        assert entry.summary == {"kept": 1}
+        assert NotComputed(2).step == 2
+        assert NotComputed(2).keys == ()
+        assert NotComputed(2, ("real", 1)).keys == ("real", 1)
 
     def test_from_document(self) -> None:
-        failed = DerivationEntry({}, {}, timedelta(), create_failure())
+        document = create_object({"step": 2, "keys": ["real", SINCE_DOCUMENT]})
 
-        for entry in (create_derivation_entry(), failed):
-            document = create_object(entry._to_document())
-
-            assert DerivationEntry._from_document(document) == entry
-
-    def test_invalid_from_document(self) -> None:
-        derivation = create_derivation_entry()._to_document()
-
-        with pytest.raises(
-            ValueError, match=re.escape("expected a failure at sit.failure")
-        ):
-            DerivationEntry._from_document(
-                create_object({**derivation, "failure": {"kind": "lorem"}})
-            )
+        assert NotComputed._from_document(document) == NotComputed(2, ("real", SINCE))
 
     def test_to_document(self) -> None:
-        assert create_derivation_entry()._to_document() == {
-            "parameters": {"node": "lorem"},
-            "summary": {"kept": 1},
-            "duration": 1.0,
+        assert NotComputed(2, ("real", SINCE))._to_document() == {
+            "kind": "not_computed",
+            "step": 2,
+            "keys": ["real", SINCE_DOCUMENT],
+        }
+
+    def test_eq(self) -> None:
+        assert NotComputed(2, ("real",)) == NotComputed(2, ("real",))
+        assert NotComputed(2, ("real",)) != NotComputed(1, ("real",))
+        assert NotComputed(2, ("real",)) != NotComputed(2)
+        assert NotComputed(2) != 2
+
+    def test_hash(self) -> None:
+        assert hash(NotComputed(2, ("real",))) == hash(NotComputed(2, ("real",)))
+        assert len({NotComputed(2), NotComputed(2), NotComputed(1)}) == 2
+
+    def test_repr(self) -> None:
+        assert repr(NotComputed(2, ("real",))) == "NotComputed(step=2, keys=('real',))"
+
+
+class TestStepRun(unittest.TestCase):
+    def test_init(self) -> None:
+        run = StepRun(("real",), timedelta(seconds=1), create_failure())
+
+        assert run.keys == ("real",)
+        assert run.duration == timedelta(seconds=1)
+        assert run.failure == create_failure()
+
+    def test_from_document(self) -> None:
+        completed = create_object({"keys": [], "duration": 1.5, "failure": None})
+        failed = create_object(
+            {
+                "keys": ["real"],
+                "duration": 1.5,
+                "failure": create_failure()._to_document(),
+            }
+        )
+
+        assert StepRun._from_document(completed) == StepRun(
+            (), timedelta(seconds=1.5), None
+        )
+        assert StepRun._from_document(failed) == StepRun(
+            ("real",), timedelta(seconds=1.5), create_failure()
+        )
+
+    def test_to_document(self) -> None:
+        assert StepRun((), timedelta(seconds=1.5), None)._to_document() == {
+            "keys": [],
+            "duration": 1.5,
             "failure": None,
         }
-        assert DerivationEntry(
-            {}, {}, timedelta(), create_failure()
+        assert StepRun(
+            ("real",), timedelta(seconds=1.5), create_failure()
         )._to_document() == {
-            "parameters": {},
-            "summary": {},
-            "duration": 0.0,
+            "keys": ["real"],
+            "duration": 1.5,
             "failure": create_failure()._to_document(),
         }
 
     def test_eq(self) -> None:
-        entry = create_derivation_entry()
+        run = StepRun((), timedelta(seconds=1), None)
 
-        assert entry == create_derivation_entry()
-        assert entry != DerivationEntry({}, {"kept": 1}, timedelta(seconds=1), None)
-        assert entry != DerivationEntry(
-            {"node": "lorem"}, {}, timedelta(seconds=1), None
-        )
-        assert entry != DerivationEntry(
-            {"node": "lorem"}, {"kept": 1}, timedelta(seconds=1), create_failure()
-        )
-        assert entry != "sit"
+        assert run == StepRun((), timedelta(seconds=1), None)
+        assert run != StepRun(("real",), timedelta(seconds=1), None)
+        assert run == StepRun((), timedelta(seconds=2), None)
+        assert run != StepRun((), timedelta(seconds=1), create_failure())
+        assert run != "run"
 
     def test_repr(self) -> None:
-        assert repr(DerivationEntry({}, {}, timedelta(seconds=1), None)) == (
-            "DerivationEntry(completed in 0:00:01)"
+        assert repr(StepRun(("real",), timedelta(seconds=1), None)) == (
+            "StepRun(('real',), completed in 0:00:01)"
         )
-        assert repr(DerivationEntry({}, {}, timedelta(), create_failure())) == (
-            "DerivationEntry(failed in 0:00:00)"
+        assert repr(StepRun((), timedelta(seconds=1), create_failure())) == (
+            "StepRun((), failed in 0:00:01)"
         )
 
 
-class TestAnalyticEntry(unittest.TestCase):
+class TestStepRecord(unittest.TestCase):
     def test_init(self) -> None:
-        entry = create_analytic_entry(description="adipiscing", parameters={"limit": 3})
+        step = create_steps()[1]
 
-        assert entry.name == "amet"
-        assert entry.title == "Amet"
-        assert entry.description == "adipiscing"
-        assert entry.parameters == {"limit": 3}
-        assert entry.duration == timedelta(seconds=0.5)
-        assert entry.result == 1
+        assert step.analytic == "lorem.Count"
+        assert step.parameters == {}
+        assert step.inputs == [0]
+        assert step.runs == [
+            StepRun(("real",), timedelta(seconds=0.5), None),
+            StepRun(("synthetic",), timedelta(seconds=0.25), create_failure()),
+        ]
+        assert create_steps()[0].parameters == {"seed": 7}
 
-        entry.parameters.clear()
+    def test_failure(self) -> None:
+        step = create_steps()[1]
 
-        assert entry.parameters == {"limit": 3}
+        assert step.failure(("synthetic",)) == create_failure()
+
+        with pytest.raises(
+            ValueError, match=re.escape("lorem.Count did not fail under ('real',)")
+        ):
+            step.failure(("real",))
+
+    def test_parameters(self) -> None:
+        step = StepRecord("lorem.Draw", {"groups": ["sit"]}, [], [])
+
+        step.parameters["groups"] = []
+
+        assert step.parameters == {"groups": ["sit"]}
+
+    def test_inputs(self) -> None:
+        step = create_steps()[1]
+
+        step.inputs.append(1)
+
+        assert step.inputs == [0]
+
+    def test_runs(self) -> None:
+        step = create_steps()[0]
+
+        step.runs.clear()
+
+        assert len(step.runs) == 1
 
     def test_from_document(self) -> None:
-        entries = [
-            create_analytic_entry(),
-            create_analytic_entry(2023, result=create_failure()),
-            create_analytic_entry("measurement", result=Measurement(1.0)),
-            create_analytic_entry(
-                "infinite",
-                result=Measurement(math.inf, -math.inf, math.inf, math.inf),
-            ),
-            create_analytic_entry(
-                "assessment", result=Assessment(1, "at least 1", passed=True)
-            ),
-        ]
-
-        rich = [
-            entry
-            for entry in create_rich_report().entries
-            if isinstance(entry, AnalyticEntry)
-        ]
-
-        for entry in entries + rich:
-            document = create_object(entry._to_document())
-
-            assert AnalyticEntry._from_document(document) == entry
-
-    def test_invalid_from_document(self) -> None:
-        analytic = create_analytic_entry()._to_document()
-        measurement = {
-            "kind": "measurement",
-            "value": 1.0,
-            "lower": None,
-            "upper": None,
-            "p_value": None,
-            "unit": "lorem",
-        }
-        assessment = {
-            "kind": "assessment",
-            "value": 1,
-            "requirement_label": "at least 1",
-            "passed": True,
-            "unit": 1,
-        }
-
-        with pytest.raises(
-            ValueError, match=re.escape("expected a value at sit.result")
-        ):
-            AnalyticEntry._from_document(
-                create_object({**analytic, "result": {"kind": "lorem"}})
-            )
-
-        with pytest.raises(
-            ValueError, match=re.escape("expected a value of Unit at sit.result.unit")
-        ):
-            AnalyticEntry._from_document(
-                create_object({**analytic, "result": measurement})
-            )
-
-        with pytest.raises(
-            ValueError, match=re.escape("expected a value of Unit at sit.result.unit")
-        ):
-            AnalyticEntry._from_document(
-                create_object({**analytic, "result": assessment})
-            )
+        for step in create_steps():
+            assert StepRecord._from_document(create_object(step._to_document())) == step
 
     def test_to_document(self) -> None:
-        table = Table(["amet", 2024], [[1, 0.5]], units={2024: Unit.Share})
-
-        assert create_analytic_entry(parameters={"limit": 3})._to_document() == {
-            "kind": "analytic",
-            "name": "amet",
-            "title": "Amet",
-            "description": None,
-            "parameters": {"limit": 3},
-            "duration": 0.5,
-            "result": 1,
-        }
-        assert create_analytic_entry(result=table)._to_document()["result"] == {
-            "kind": "table",
-            "headings": ["amet", 2024],
-            "rows": [[1, 0.5]],
-            "units": [None, "share"],
-            "printed_rows": None,
+        assert create_steps()[0]._to_document() == {
+            "analytic": "lorem.Draw",
+            "parameters": {"seed": 7},
+            "inputs": [],
+            "runs": [{"keys": [], "duration": 1.0, "failure": None}],
         }
 
-    def test_result(self) -> None:
-        assert create_analytic_entry(result=1).result == 1
-        assert create_analytic_entry(result=create_failure()).result == create_failure()
-
     def test_eq(self) -> None:
-        assert create_analytic_entry() == create_analytic_entry()
-        assert create_analytic_entry() != create_analytic_entry(result=2)
-        assert create_analytic_entry() != create_analytic_entry(name="elit")
-        assert create_analytic_entry() != create_analytic_entry(parameters={"limit": 3})
-        assert create_analytic_entry() != "amet"
+        step = create_steps()[0]
+
+        assert step == create_steps()[0]
+        assert step != StepRecord("lorem.Other", {"seed": 7}, [], step.runs)
+        assert step != StepRecord("lorem.Draw", {}, [], step.runs)
+        assert step != StepRecord("lorem.Draw", {"seed": 7}, [1], step.runs)
+        assert step != StepRecord("lorem.Draw", {"seed": 7}, [], [])
+        assert step != "lorem.Draw"
 
     def test_repr(self) -> None:
-        assert repr(create_analytic_entry()) == "AnalyticEntry('amet', 1)"
-
-
-class TestGroupEntry(unittest.TestCase):
-    def test_init(self) -> None:
-        entry = create_group_entry()
-
-        assert entry.name == "sit"
-        assert entry.title == "sit"
-        assert entry.description == "adipiscing"
-        assert entry.derivation == create_derivation_entry()
-        assert len(entry.entries) == 2
-        assert entry.layout is Layout.Section
-        assert (
-            GroupEntry("sit", "sit", None, None, [], layout=Layout.Inline).layout
-            is Layout.Inline
-        )
-
-        entry.entries.clear()
-
-        assert len(entry.entries) == 2
-
-    def test_from_document(self) -> None:
-        appendix = GroupEntry("sit", "sit", None, None, [], layout=Layout.Appendix)
-
-        for entry in (create_group_entry(), create_report().group("across"), appendix):
-            document = create_object(entry._to_document())
-
-            assert GroupEntry._from_document(document) == entry
-
-    def test_invalid_from_document(self) -> None:
-        analytic = create_analytic_entry()._to_document()
-        group = create_group_entry()._to_document()
-
-        with pytest.raises(
-            ValueError, match=re.escape("expected an entry at sit.entries[0]")
-        ):
-            GroupEntry._from_document(
-                create_object({**group, "entries": [{**analytic, "kind": "lorem"}]})
-            )
-
-    def test_to_document(self) -> None:
-        document = create_group_entry()._to_document()
-
-        assert document["kind"] == "group"
-        assert document["name"] == "sit"
-        assert document["title"] == "sit"
-        assert document["description"] == "adipiscing"
-        assert document["layout"] == "section"
-        assert document["derivation"] == create_derivation_entry()._to_document()
-        assert document["entries"] == [
-            entry._to_document() for entry in create_group_entry().entries
-        ]
-
-    def test_with_entries(self) -> None:
-        entry = create_group_entry()
-
-        emptied = entry._with_entries([])
-
-        assert emptied.entries == []
-        assert emptied.name == "sit"
-        assert emptied.title == "sit"
-        assert emptied.description == "adipiscing"
-        assert emptied.derivation == entry.derivation
-        assert len(entry.entries) == 2
-        assert entry._with_entries(entry.entries) == entry
-        assert (
-            GroupEntry("sit", "sit", None, None, [], layout=Layout.Inline)
-            ._with_entries([])
-            .layout
-            is Layout.Inline
-        )
-
-    def test_group(self) -> None:
-        assert create_group_entry().group("elit").name == "elit"
-
-    def test_invalid_group(self) -> None:
-        with pytest.raises(KeyError, match="cannot find group 'amet'"):
-            create_group_entry().group("amet")
-
-    def test_analytic(self) -> None:
-        assert create_group_entry().analytic("amet") == create_analytic_entry()
-
-    def test_invalid_analytic(self) -> None:
-        with pytest.raises(KeyError, match="cannot find analytic 'elit'"):
-            create_group_entry().analytic("elit")
-
-    def test_analytics(self) -> None:
-        assert list(create_group_entry().analytics()) == [
-            (("amet",), create_analytic_entry()),
-            (
-                ("elit", "consectetur"),
-                create_analytic_entry("consectetur", result="dolor"),
-            ),
-        ]
-        assert list(create_report().group("across").analytics()) == []
-
-    def test_keyed_group(self) -> None:
-        across = create_report().group("across")
-
-        assert across.keyed_group("sit") == create_keyed_group_entry()
-
-    def test_invalid_keyed_group(self) -> None:
-        with pytest.raises(KeyError, match="cannot find keyed group 'amet'"):
-            create_report().group("across").keyed_group("amet")
-
-    def test_keyed_analytic(self) -> None:
-        across = create_report().group("across")
-
-        assert across.keyed_analytic("amet") == create_keyed_analytic_entry()
-
-    def test_invalid_keyed_analytic(self) -> None:
-        with pytest.raises(KeyError, match="cannot find keyed analytic 'sit'"):
-            create_report().group("across").keyed_analytic("sit")
-
-    def test_keyed_analytics(self) -> None:
-        assert list(create_report().group("across").keyed_analytics()) == [
-            (("amet",), create_keyed_analytic_entry()),
-            (("sit", "amet"), create_keyed_analytic_entry()),
-            (
-                ("sit", "elit", "consectetur"),
-                create_keyed_analytic_entry("consectetur"),
-            ),
-        ]
-        assert list(create_group_entry().keyed_analytics()) == []
-
-    def test_eq(self) -> None:
-        assert create_group_entry() == create_group_entry()
-        assert create_group_entry() != GroupEntry("sit", "sit", None, None, [])
-        assert create_group_entry() != GroupEntry("sit", "sit", None, None, [])
-        assert GroupEntry("sit", "sit", None, None, []) != GroupEntry(
-            "sit", "sit", None, None, [], layout=Layout.Inline
-        )
-        assert create_group_entry() != "sit"
-
-    def test_repr(self) -> None:
-        assert repr(create_group_entry()) == "GroupEntry('sit', entries=2)"
+        assert repr(create_steps()[1]) == "StepRecord('lorem.Count', runs=2)"
 
 
 class TestKeyedResult(unittest.TestCase):
     def test_init(self) -> None:
-        keyed = create_keyed_result()
+        inner = KeyedResults([KeyedResult("x", 1)])
 
-        assert keyed.key == "real"
-        assert keyed.duration == timedelta(seconds=0.25)
-        assert keyed.result == 1
-        assert create_keyed_result(2023).key == 2023
+        assert KeyedResult("real", 3).key == "real"
+        assert KeyedResult("real", 3).result == 3
+        assert KeyedResult("real", NotComputed(1)).result == NotComputed(1)
+        assert KeyedResult("real", inner).result == inner
 
     def test_from_document(self) -> None:
-        for keyed in (create_keyed_result(), create_keyed_result(2023, result=2)):
-            document = create_object(keyed._to_document())
+        document = create_object({"key": SINCE_DOCUMENT, "result": 3})
+        nested = create_object(
+            {
+                "key": "real",
+                "result": {"kind": "by_key", "grouped": True, "results": []},
+            }
+        )
 
-            assert KeyedResult._from_document(document) == keyed
+        assert KeyedResult._from_document(document) == KeyedResult(SINCE, 3)
+        assert KeyedResult._from_document(nested) == KeyedResult(
+            "real", KeyedResults([], grouped=True)
+        )
 
     def test_to_document(self) -> None:
-        assert create_keyed_result()._to_document() == {
-            "key": "real",
-            "duration": 0.25,
-            "result": 1,
+        assert KeyedResult(SINCE, NotComputed(1))._to_document() == {
+            "key": SINCE_DOCUMENT,
+            "result": {"kind": "not_computed", "step": 1, "keys": []},
         }
 
     def test_eq(self) -> None:
-        assert create_keyed_result() == create_keyed_result()
-        assert create_keyed_result() != create_keyed_result(result=2)
-        assert create_keyed_result() != create_keyed_result("synthetic")
-        assert create_keyed_result() != KeyedResult("real", timedelta(), 1)
-        assert create_keyed_result() != "real"
+        assert KeyedResult("real", 3) == KeyedResult("real", 3)
+        assert KeyedResult("real", 3) != KeyedResult("control", 3)
+        assert KeyedResult("real", 3) != KeyedResult("real", 4)
+        assert KeyedResult("real", 3) != ("real", 3)
 
     def test_repr(self) -> None:
-        assert repr(create_keyed_result()) == "KeyedResult('real', 1)"
+        assert repr(KeyedResult("real", 3)) == "KeyedResult('real', 3)"
 
 
-class TestKeyedAnalyticEntry(unittest.TestCase):
+class TestKeyedResults(unittest.TestCase):
     def test_init(self) -> None:
-        entry = create_keyed_analytic_entry()
+        results = KeyedResults([KeyedResult("real", 3)], grouped=True)
 
-        assert entry.name == "amet"
-        assert entry.title == "Amet"
-        assert entry.description is None
-        assert entry.parameters == {"limit": 3}
-        assert entry.results == [
-            create_keyed_result(),
-            create_keyed_result("synthetic", result=2),
-        ]
-        assert entry.keys == ["real", "synthetic"]
+        assert results.grouped
+        assert results.results == [KeyedResult("real", 3)]
+        assert not KeyedResults([]).grouped
 
-        entry.parameters.clear()
-        entry.results.clear()
+    def test_results(self) -> None:
+        results = KeyedResults([KeyedResult("real", 3)])
 
-        assert entry.parameters == {"limit": 3}
-        assert len(entry.results) == 2
+        results.results.clear()
+
+        assert results.results == [KeyedResult("real", 3)]
 
     def test_from_document(self) -> None:
-        rich = [
-            entry
-            for entry in create_rich_report().entries
-            if isinstance(entry, KeyedAnalyticEntry)
-        ]
-
-        for entry in [create_keyed_analytic_entry(), *rich]:
-            document = create_object(entry._to_document())
-
-            assert KeyedAnalyticEntry._from_document(document) == entry
-
-    def test_to_document(self) -> None:
-        document = create_keyed_analytic_entry()._to_document()
-
-        assert document["kind"] == "keyed_analytic"
-        assert document["name"] == "amet"
-        assert document["title"] == "Amet"
-        assert document["description"] is None
-        assert document["parameters"] == {"limit": 3}
-        assert document["results"] == [
-            create_keyed_result()._to_document(),
-            create_keyed_result("synthetic", result=2)._to_document(),
-        ]
-
-    def test_to_document_distributions(self) -> None:
-        distributions = [Distribution([1.0, 2.0]), Distribution([8.0, 9.0])]
-        shared = create_keyed_analytic_entry(
-            results=[
-                create_keyed_result(result=distributions[0]),
-                create_keyed_result("synthetic", result=distributions[1]),
-            ]
-        )._to_document()
-        partial = create_keyed_analytic_entry(
-            results=[
-                create_keyed_result(result=distributions[0]),
-                create_keyed_result("synthetic", result=create_failure()),
-            ]
-        )._to_document()
-
-        histograms = Distribution.shared_histograms(distributions)
-        assert [keyed["result"] for keyed in shared["results"]] == [
-            distributions[0]._to_document(histograms[0]),
-            distributions[1]._to_document(histograms[1]),
-        ]
-        assert partial["results"][0]["result"] == distributions[0]._to_document(
-            distributions[0].histogram()
-        )
-        assert partial["results"][1]["result"] == create_failure()._to_document()
-
-        disagreeing = [
-            Distribution([1.5, 2.5], bins=Bins(scale=Scale.Linear)),
-            Distribution([20.5, 2.5], bins=Bins(scale=Scale.Logarithmic)),
-        ]
-        separate = create_keyed_analytic_entry(
-            results=[
-                create_keyed_result(result=disagreeing[0]),
-                create_keyed_result("synthetic", result=disagreeing[1]),
-            ]
-        )._to_document()
-
-        assert [keyed["result"] for keyed in separate["results"]] == [
-            disagreeing[0]._to_document(disagreeing[0].histogram()),
-            disagreeing[1]._to_document(disagreeing[1].histogram()),
-        ]
-
-    def test_result(self) -> None:
-        assert create_keyed_analytic_entry().result("synthetic") == 2
-
-    def test_invalid_result(self) -> None:
-        with pytest.raises(KeyError, match="cannot find key 'holdout'"):
-            create_keyed_analytic_entry().result("holdout")
-
-    def test_eq(self) -> None:
-        assert create_keyed_analytic_entry() == create_keyed_analytic_entry()
-        assert create_keyed_analytic_entry() != create_keyed_analytic_entry("elit")
-        assert create_keyed_analytic_entry() != create_keyed_analytic_entry(
-            results=[create_keyed_result()]
-        )
-        assert create_keyed_analytic_entry() != KeyedAnalyticEntry(
-            "amet", "Amet", None, {}, create_keyed_analytic_entry().results
-        )
-        assert create_keyed_analytic_entry() != "amet"
-
-    def test_repr(self) -> None:
-        assert repr(create_keyed_analytic_entry()) == (
-            "KeyedAnalyticEntry('amet', keys=['real', 'synthetic'])"
+        results = KeyedResults(
+            [KeyedResult("f", KeyedResults([KeyedResult("x", 1)]))], grouped=True
         )
 
-
-class TestKeyedGroupEntry(unittest.TestCase):
-    def test_init(self) -> None:
-        entry = create_keyed_group_entry()
-
-        assert entry.name == "sit"
-        assert entry.title == "sit"
-        assert entry.description == "adipiscing"
-        assert entry.derivations["real"] == create_derivation_entry()
-        assert entry.derivations["synthetic"].failure == create_failure()
-        assert list(entry.derivations) == ["real", "synthetic"]
-        assert len(entry.entries) == 2
-        assert entry.layout is Layout.Section
         assert (
-            KeyedGroupEntry("sit", "sit", None, {}, [], layout=Layout.Appendix).layout
-            is Layout.Appendix
-        )
-
-        entry.derivations.clear()
-        entry.entries.clear()
-
-        assert len(entry.derivations) == 2
-        assert len(entry.entries) == 2
-
-    def test_from_document(self) -> None:
-        document = create_object(create_keyed_group_entry()._to_document())
-        inline = KeyedGroupEntry("sit", "sit", None, {}, [], layout=Layout.Inline)
-
-        assert KeyedGroupEntry._from_document(document) == create_keyed_group_entry()
-        assert (
-            KeyedGroupEntry._from_document(create_object(inline._to_document()))
-            == inline
+            KeyedResults._from_document(create_object(results._to_document()))
+            == results
         )
 
     def test_invalid_from_document(self) -> None:
-        analytic = create_analytic_entry()._to_document()
-        keyed_group = create_keyed_group_entry()._to_document()
+        document = {"kind": "by_key", "grouped": 1, "results": []}
 
         with pytest.raises(
-            ValueError,
-            match=re.escape(
-                "expected a keyed analytic or a keyed group at sit.entries[0]"
-            ),
+            ValueError, match=re.escape("expected a boolean at report.grouped")
         ):
-            KeyedGroupEntry._from_document(
-                create_object(
-                    {**keyed_group, "entries": [{**analytic, "kind": "group"}]}
-                )
-            )
-
-        with pytest.raises(
-            ValueError,
-            match=re.escape("expected 'derivation' at sit.derivations[0]"),
-        ):
-            KeyedGroupEntry._from_document(
-                create_object({**keyed_group, "derivations": [{"key": "real"}]})
-            )
+            KeyedResults._from_document(create_object(document))
 
     def test_to_document(self) -> None:
-        document = create_keyed_group_entry()._to_document()
+        assert KeyedResults([KeyedResult("real", 3)], grouped=True)._to_document() == {
+            "kind": "by_key",
+            "grouped": True,
+            "results": [{"key": "real", "result": 3}],
+        }
 
-        assert document["kind"] == "keyed_group"
-        assert document["name"] == "sit"
-        assert document["title"] == "sit"
-        assert document["description"] == "adipiscing"
-        assert document["layout"] == "section"
-        assert document["derivations"] == [
-            {"key": "real", "derivation": create_derivation_entry()._to_document()},
-            {
-                "key": "synthetic",
-                "derivation": DerivationEntry(
-                    {}, {}, timedelta(), create_failure()
-                )._to_document(),
-            },
-        ]
-        assert document["entries"] == [
-            entry._to_document() for entry in create_keyed_group_entry().entries
-        ]
+    def test_eq(self) -> None:
+        results = KeyedResults([KeyedResult("real", 3)], grouped=True)
 
-    def test_keyed_group(self) -> None:
-        assert create_keyed_group_entry().keyed_group("elit").name == "elit"
+        assert results == KeyedResults([KeyedResult("real", 3)], grouped=True)
+        assert results != KeyedResults([KeyedResult("real", 3)])
+        assert results != KeyedResults([], grouped=True)
+        assert results != [KeyedResult("real", 3)]
 
-    def test_invalid_keyed_group(self) -> None:
-        with pytest.raises(KeyError, match="cannot find keyed group 'amet'"):
-            create_keyed_group_entry().keyed_group("amet")
-
-    def test_keyed_analytic(self) -> None:
-        assert create_keyed_group_entry().keyed_analytic("amet") == (
-            create_keyed_analytic_entry()
+    def test_repr(self) -> None:
+        assert repr(KeyedResults([KeyedResult("real", 3)], grouped=True)) == (
+            "KeyedResults([KeyedResult('real', 3)], grouped=True)"
         )
 
-    def test_invalid_keyed_analytic(self) -> None:
-        with pytest.raises(KeyError, match="cannot find keyed analytic 'elit'"):
-            create_keyed_group_entry().keyed_analytic("elit")
 
-    def test_keyed_analytics(self) -> None:
-        assert list(create_keyed_group_entry().keyed_analytics()) == [
-            (("amet",), create_keyed_analytic_entry()),
-            (("elit", "consectetur"), create_keyed_analytic_entry("consectetur")),
+class TestResultRecord(unittest.TestCase):
+    def test_init(self) -> None:
+        record = create_result_record()
+        keyed = create_keyed_record()
+
+        assert record.path == ("dolor", "amet")
+        assert record.title == "Amet"
+        assert record.description == "Lorem ipsum."
+        assert record.steps == [0]
+        assert record.result == 15
+        assert record.arrangement is None
+        assert record.rows is None
+        assert keyed.arrangement is Arrangement.Panels
+        assert keyed.rows == 5
+        assert keyed.result == KeyedResults(
+            [
+                KeyedResult("real", 3),
+                KeyedResult("synthetic", NotComputed(1, ("synthetic",))),
+            ],
+            grouped=True,
+        )
+
+    def test_description(self) -> None:
+        pieces = ["See ", Reference(("amet",), "the table")]
+        record = ResultRecord(("text",), None, pieces, [], "sed")
+        section = SectionEntry("dolor", "Dolor", pieces, [])
+
+        pieces.append(".")
+        description = record.description
+
+        assert isinstance(description, list)
+
+        description.clear()
+
+        assert record.description == ["See ", Reference(("amet",), "the table")]
+        assert section.description == ["See ", Reference(("amet",), "the table")]
+
+    def test_steps(self) -> None:
+        record = create_result_record()
+
+        record.steps.append(1)
+
+        assert record.steps == [0]
+
+    def test_from_document(self) -> None:
+        values = [
+            1.5,
+            SINCE,
+            Table(["a"], [[1]]),
+            Text(["Lorem ipsum."]),
+            Measurement.from_proportion(1, 4),
+            create_failure(),
+            NotComputed(1, ("real",)),
+        ]
+
+        for value in values:
+            record = ResultRecord(("amet",), "Amet", None, [1], value)
+
+            assert (
+                ResultRecord._from_document(create_object(record._to_document()))
+                == record
+            )
+
+        written = ResultRecord(
+            (SINCE, 1),
+            None,
+            ["See ", Reference(("dolor", 1), "the table"), "."],
+            [1],
+            2,
+        )
+        keyed = create_keyed_record()
+
+        assert (
+            ResultRecord._from_document(create_object(written._to_document()))
+            == written
+        )
+        assert ResultRecord._from_document(create_object(keyed._to_document())) == keyed
+
+    def test_invalid_from_document(self) -> None:
+        unknown = {**create_result_record()._to_document(), "result": {"kind": "lorem"}}
+        undescribed = {**create_result_record()._to_document(), "description": 1}
+
+        with pytest.raises(
+            ValueError, match=re.escape("expected a value at report.result")
+        ):
+            ResultRecord._from_document(create_object(unknown))
+
+        with pytest.raises(
+            ValueError,
+            match=re.escape("expected a string or an array at report.description"),
+        ):
+            ResultRecord._from_document(create_object(undescribed))
+
+    def test_to_document(self) -> None:
+        assert create_result_record()._to_document() == {
+            "path": ["dolor", "amet"],
+            "title": "Amet",
+            "description": "Lorem ipsum.",
+            "steps": [0],
+            "arrangement": None,
+            "rows": None,
+            "result": 15,
+        }
+        assert create_keyed_record()._to_document() == {
+            "path": ["dolor", "by cohort"],
+            "title": "By cohort",
+            "description": None,
+            "steps": [1],
+            "arrangement": "panels",
+            "rows": 5,
+            "result": {
+                "kind": "by_key",
+                "grouped": True,
+                "results": [
+                    {"key": "real", "result": 3},
+                    {
+                        "key": "synthetic",
+                        "result": {
+                            "kind": "not_computed",
+                            "step": 1,
+                            "keys": ["synthetic"],
+                        },
+                    },
+                ],
+            },
+        }
+        assert (
+            ResultRecord(
+                ("share",), None, None, [], Measurement.from_proportion(1, 4)
+            )._to_document()["result"]
+            == create_measurement_document()
+        )
+        assert ResultRecord(
+            ("share",), None, ["See ", Reference(("dolor",))], [], 1
+        )._to_document()["description"] == [
+            "See ",
+            {"kind": "path", "names": ["dolor"], "text": None},
         ]
 
     def test_eq(self) -> None:
-        assert create_keyed_group_entry() == create_keyed_group_entry()
-        assert create_keyed_group_entry() != KeyedGroupEntry("sit", "sit", None, {}, [])
-        assert create_keyed_group_entry() != KeyedGroupEntry(
-            "sit",
-            "sit",
-            "adipiscing",
-            {},
-            create_keyed_group_entry().entries,
+        record = create_result_record()
+
+        assert record == create_result_record()
+        assert record != ResultRecord(("elit",), "Amet", "Lorem ipsum.", [0], 15)
+        assert record != ResultRecord(
+            ("dolor", "amet"), "Elit", "Lorem ipsum.", [0], 15
         )
-        assert KeyedGroupEntry("sit", "sit", None, {}, []) != KeyedGroupEntry(
-            "sit", "sit", None, {}, [], layout=Layout.Inline
+        assert record != ResultRecord(("dolor", "amet"), "Amet", None, [0], 15)
+        assert record != ResultRecord(("dolor", "amet"), "Amet", "Lorem ipsum.", [], 15)
+        assert record != ResultRecord(
+            ("dolor", "amet"), "Amet", "Lorem ipsum.", [0], 25
         )
-        assert create_keyed_group_entry() != "sit"
+        assert record != ResultRecord(
+            ("dolor", "amet"),
+            "Amet",
+            "Lorem ipsum.",
+            [0],
+            15,
+            arrangement=Arrangement.Overlay,
+        )
+        assert record != ResultRecord(
+            ("dolor", "amet"), "Amet", "Lorem ipsum.", [0], 15, rows=1
+        )
+        assert record != 15
 
     def test_repr(self) -> None:
-        assert repr(create_keyed_group_entry()) == "KeyedGroupEntry('sit', entries=2)"
+        assert repr(create_result_record()) == "ResultRecord(('dolor', 'amet'), 15)"
+
+
+class TestResultEntry(unittest.TestCase):
+    def test_init(self) -> None:
+        record = create_keyed_record()
+        entry = ResultEntry(record, ["real"])
+
+        assert entry.record is record
+        assert entry.keys == ("real",)
+        assert entry.name == "by cohort"
+        assert entry.title == "By cohort"
+        assert entry.description is None
+        assert entry.steps == [1]
+        assert entry.arrangement is Arrangement.Panels
+        assert entry.rows == 5
+        assert entry.result == 3
+        assert create_result_entry().keys == ()
+        assert create_result_entry().description == "Lorem ipsum."
+
+    def test_result(self) -> None:
+        nested = ResultRecord(
+            ("nested",),
+            None,
+            None,
+            [],
+            KeyedResults(
+                [
+                    KeyedResult("a", KeyedResults([])),
+                    KeyedResult("b", KeyedResults([KeyedResult("x", 1)])),
+                ]
+            ),
+        )
+
+        assert create_keyed_entry().result == create_keyed_record().result
+        assert ResultEntry(nested, ["b"]).result == KeyedResults([KeyedResult("x", 1)])
+        assert ResultEntry(nested, ["b", "x"]).result == 1
+        assert ResultEntry(nested, ["a"]).result == KeyedResults([])
+
+    def test_invalid_result(self) -> None:
+        with pytest.raises(KeyError, match=re.escape("cannot find a result under 'x'")):
+            _ = ResultEntry(create_keyed_record(), ["x"]).result
+
+        with pytest.raises(KeyError, match=re.escape("3 has no results by key")):
+            _ = ResultEntry(create_keyed_record(), ["real", "x"]).result
+
+    def test_value(self) -> None:
+        plain = ResultRecord(
+            ("by cohort",), None, None, [], KeyedResults([KeyedResult("real", 3)])
+        )
+        nested = ResultRecord(
+            ("nested",),
+            None,
+            None,
+            [],
+            KeyedResults(
+                [
+                    KeyedResult("a", KeyedResults([], grouped=True)),
+                    KeyedResult("b", KeyedResults([KeyedResult("x", 1)])),
+                ],
+                grouped=True,
+            ),
+        )
+        value = ResultEntry(nested).value()
+
+        assert create_result_entry().value() == 15
+        assert ResultEntry(create_keyed_record(), ["real"]).value() == 3
+        assert type(ResultEntry(plain).value()) is dict
+        assert ResultEntry(plain).value() == {"real": 3}
+        assert isinstance(value, GroupedValue)
+        assert isinstance(value["a"], GroupedValue)
+        assert type(value["b"]) is dict
+        assert value == {"a": {}, "b": {"x": 1}}
+
+    def test_invalid_value(self) -> None:
+        not_computed = ResultRecord(("amet",), "Amet", None, [0], NotComputed(0))
+
+        with pytest.raises(NoResultError, match=re.escape("'amet' was not computed")):
+            ResultEntry(not_computed).value()
+
+        with pytest.raises(
+            NoResultError,
+            match=re.escape("'by cohort' was not computed under 'synthetic'"),
+        ):
+            create_keyed_entry().value()
+
+        with pytest.raises(
+            NoResultError,
+            match=re.escape("'by cohort' was not computed under 'synthetic'"),
+        ):
+            ResultEntry(create_keyed_record(), ["synthetic"]).value()
+
+    def test_from_document(self) -> None:
+        record = create_keyed_record()
+        entry = ResultEntry(record, ["real"])
+        found = ResultEntry._from_document(
+            create_object(entry._to_document()), {record.path: record}, ("dolor",)
+        )
+
+        assert found == entry
+        assert found.record is record
+
+    def test_invalid_from_document(self) -> None:
+        record = create_keyed_record()
+
+        with pytest.raises(
+            ValueError,
+            match=re.escape("no result is recorded for the entry at report"),
+        ):
+            ResultEntry._from_document(
+                create_object(ResultEntry(record)._to_document()),
+                {record.path: record},
+                (),
+            )
+
+    def test_to_document(self) -> None:
+        assert create_result_entry()._to_document() == {
+            "kind": "result",
+            "name": "amet",
+            "keys": [],
+        }
+        assert ResultEntry(create_keyed_record(), [SINCE])._to_document() == {
+            "kind": "result",
+            "name": "by cohort",
+            "keys": [SINCE_DOCUMENT],
+        }
+
+    def test_eq(self) -> None:
+        entry = ResultEntry(create_keyed_record(), ["real"])
+
+        assert entry == ResultEntry(create_keyed_record(), ["real"])
+        assert entry != ResultEntry(create_keyed_record(), ["synthetic"])
+        assert entry != ResultEntry(create_result_record(), ["real"])
+        assert entry != 3
+
+    def test_repr(self) -> None:
+        assert repr(ResultEntry(create_keyed_record(), ["real"])) == (
+            "ResultEntry('by cohort', keys=('real',))"
+        )
+
+
+class TestGroupEntry(unittest.TestCase):
+    def test_init(self) -> None:
+        section = create_section_entry()
+
+        assert section.name == "dolor"
+        assert section.title == "Dolor"
+        assert section.description == "Sit amet."
+        assert section.layout is Layout.Headed
+        assert not section.by_key
+        assert len(section.entries) == 3
+        concepts = section.entry("concepts")
+
+        assert isinstance(concepts, SectionEntry)
+        assert concepts.layout is Layout.Appendix
+        assert concepts.by_key
+
+    def test_entries(self) -> None:
+        section = create_section_entry()
+
+        section.entries.clear()
+
+        assert len(section.entries) == 3
+
+    def test_entry(self) -> None:
+        section = create_section_entry()
+        concepts = section.entry("concepts")
+
+        assert section.entry() is section
+        assert section.entry("amet") == create_result_entry()
+        assert isinstance(concepts, SectionEntry)
+        assert [section.name for section in concepts.entries] == [5491, 5492]
+        assert section.entry("concepts", 5491).title == "Appendectomy"
+        assert create_result_at(section, "concepts", 5492, "count").value() == 4
+
+    def test_invalid_entry(self) -> None:
+        with pytest.raises(KeyError, match=re.escape("cannot find entry 'elit'")):
+            create_section_entry().entry("elit")
+
+        with pytest.raises(KeyError, match=re.escape("cannot find entry 'count'")):
+            create_section_entry().entry("amet", "count")
+
+    def test_from_document(self) -> None:
+        section = create_section_entry()
+        records = {record.path: record for record in create_result_records([section])}
+        written = SectionEntry("dolor", "Dolor", ["See ", Reference(("amet",))], [])
+
+        assert (
+            SectionEntry._from_document(
+                create_object(section._to_document()), records, (), of_key=False
+            )
+            == section
+        )
+        assert (
+            SectionEntry._from_document(
+                create_object(written._to_document()), {}, (), of_key=False
+            )
+            == written
+        )
+
+    def test_invalid_from_document(self) -> None:
+        unknown = {
+            **SectionEntry("dolor", "Dolor", None, [])._to_document(),
+            "entries": [{"kind": "lorem"}],
+        }
+
+        with pytest.raises(
+            ValueError, match=re.escape("expected an entry at report.entries[0]")
+        ):
+            SectionEntry._from_document(create_object(unknown), {}, (), of_key=False)
+
+    def test_to_document(self) -> None:
+        assert SectionEntry(
+            "dolor",
+            "Dolor",
+            None,
+            [create_result_entry()],
+            layout=Layout.Hidden,
+            by_key=True,
+        )._to_document() == {
+            "kind": "section",
+            "name": "dolor",
+            "title": "Dolor",
+            "description": None,
+            "layout": "hidden",
+            "by_key": True,
+            "entries": [create_result_entry()._to_document()],
+        }
+
+    def test_eq(self) -> None:
+        section = SectionEntry("dolor", "Dolor", "Sit.", [create_result_entry()])
+
+        assert section == SectionEntry(
+            "dolor", "Dolor", "Sit.", [create_result_entry()]
+        )
+        assert section != SectionEntry("elit", "Dolor", "Sit.", [create_result_entry()])
+        assert section != SectionEntry("dolor", "Elit", "Sit.", [create_result_entry()])
+        assert section != SectionEntry("dolor", "Dolor", None, [create_result_entry()])
+        assert section != SectionEntry("dolor", "Dolor", "Sit.", [])
+        assert section != SectionEntry(
+            "dolor", "Dolor", "Sit.", [create_result_entry()], layout=Layout.Inline
+        )
+        assert section != SectionEntry(
+            "dolor", "Dolor", "Sit.", [create_result_entry()], by_key=True
+        )
+        assert section != "dolor"
+
+    def test_repr(self) -> None:
+        assert repr(create_section_entry()) == "SectionEntry('dolor', entries=3)"
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ MedRecords is built using Python. To contribute effectively, you'll need to set 
 
 **Using the Makefile:**
 
-MedRecords utilizes a `Makefile` to manage development tasks. Here's a breakdown of the available commands and their functionalities:
+MedRecords uses a `Makefile` to manage development tasks. Here are the commands it offers:
 
 - **install:** Sets up the virtual environment and installs the project in editable mode (meaning changes to the code are reflected without needing to reinstall).
 - **install-dev:** Similar to `install`, but additionally installs development dependencies needed for running tests, linting, code formatting and the documentation.

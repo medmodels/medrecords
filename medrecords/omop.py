@@ -44,12 +44,11 @@ if TYPE_CHECKING:
 class OmopPlugin(Plugin):
     """Plugin that loads OMOP vocabulary tables into a MedRecord.
 
-    The plugin reserves one group per vocabulary table. It refuses to attach to a
-    MedRecord that already holds one of them, and refuses every change that names
-    a reserved group. Every other change is narrowed to the part of the MedRecord
-    that is not the vocabulary, so the vocabulary survives changes that would
-    otherwise sweep it up. Removing the plugin leaves the vocabulary in the
-    MedRecord, where changes reach it like any other data.
+    The plugin reserves one group per vocabulary table. It cannot be added to a
+    MedRecord that already contains one of these groups, and it refuses every
+    change to a reserved group. Every other change is restricted to the nodes and
+    edges outside the vocabulary, so the vocabulary is left untouched. Removing
+    the plugin leaves the vocabulary in the MedRecord as ordinary data.
     """
 
     vocabulary_nodes: List[Tuple[Tuple[pl.DataFrame, str], GroupIndex]]
@@ -283,7 +282,7 @@ class OmopPlugin(Plugin):
             Changes: The changes that add the vocabulary.
 
         Raises:
-            ValueError: If the MedRecord already holds a reserved group.
+            ValueError: If the MedRecord already contains a reserved group.
         """
         taken_groups = [
             group for group in self.reserved_groups if medrecord.contains_group(group)
@@ -291,7 +290,7 @@ class OmopPlugin(Plugin):
 
         if taken_groups:
             listed_groups = ", ".join(repr(group) for group in taken_groups)
-            msg = f"the MedRecord already holds {listed_groups}, reserved by the OMOP plugin"
+            msg = f"the MedRecord already contains {listed_groups}, which the OMOP plugin reserves"
             raise ValueError(msg)
 
         return self._vocabulary_changes()
@@ -301,9 +300,9 @@ class OmopPlugin(Plugin):
     ) -> None:
         """Refuses nodes added in a group the plugin reserves.
 
-        A MedRecord hands the changes initialize returns back to this hook, where
-        the reserved groups do not exist yet, so only a group that is already
-        there is refused.
+        The changes returned by initialize also pass through this hook, before
+        the reserved groups exist, so only a reserved group that already exists
+        is refused.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -317,9 +316,9 @@ class OmopPlugin(Plugin):
     ) -> None:
         """Refuses edges added in a group the plugin reserves.
 
-        A MedRecord hands the changes initialize returns back to this hook, where
-        the reserved groups do not exist yet, so only a group that is already
-        there is refused.
+        The changes returned by initialize also pass through this hook, before
+        the reserved groups exist, so only a reserved group that already exists
+        is refused.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -331,7 +330,7 @@ class OmopPlugin(Plugin):
     def pre_remove_nodes(
         self, medrecord: MedRecord, removal: RemoveNodes
     ) -> Optional[Changes]:
-        """Keeps a removal off the nodes of the OMOP vocabulary.
+        """Excludes the OMOP vocabulary nodes from a node removal.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -351,7 +350,7 @@ class OmopPlugin(Plugin):
     def pre_remove_edges(
         self, medrecord: MedRecord, removal: RemoveEdges
     ) -> Optional[Changes]:
-        """Keeps a removal off the edges of the OMOP vocabulary.
+        """Excludes the OMOP vocabulary edges from an edge removal.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -371,10 +370,7 @@ class OmopPlugin(Plugin):
     def pre_set_node_attributes(
         self, medrecord: MedRecord, assignment: SetNodeAttributes
     ) -> Optional[Changes]:
-        """Keeps an assignment off the nodes of the OMOP vocabulary.
-
-        A merge that resolves conflicts in favour of the other MedRecord arrives
-        here, and would otherwise write over the attributes of a vocabulary node.
+        """Excludes the OMOP vocabulary nodes from an attribute assignment.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -396,7 +392,7 @@ class OmopPlugin(Plugin):
     def pre_replace_node_attributes(
         self, medrecord: MedRecord, assignment: ReplaceNodeAttributes
     ) -> Optional[Changes]:
-        """Keeps a replacement off the nodes of the OMOP vocabulary.
+        """Excludes the OMOP vocabulary nodes from an attribute replacement.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -418,7 +414,7 @@ class OmopPlugin(Plugin):
     def pre_remove_node_attributes(
         self, medrecord: MedRecord, removal: RemoveNodeAttributes
     ) -> Optional[Changes]:
-        """Keeps an attribute removal off the nodes of the OMOP vocabulary.
+        """Excludes the OMOP vocabulary nodes from an attribute removal.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -438,7 +434,7 @@ class OmopPlugin(Plugin):
     def pre_set_edge_attributes(
         self, medrecord: MedRecord, assignment: SetEdgeAttributes
     ) -> Optional[Changes]:
-        """Keeps an assignment off the edges of the OMOP vocabulary.
+        """Excludes the OMOP vocabulary edges from an attribute assignment.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -460,7 +456,7 @@ class OmopPlugin(Plugin):
     def pre_replace_edge_attributes(
         self, medrecord: MedRecord, assignment: ReplaceEdgeAttributes
     ) -> Optional[Changes]:
-        """Keeps a replacement off the edges of the OMOP vocabulary.
+        """Excludes the OMOP vocabulary edges from an attribute replacement.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -482,7 +478,7 @@ class OmopPlugin(Plugin):
     def pre_remove_edge_attributes(
         self, medrecord: MedRecord, removal: RemoveEdgeAttributes
     ) -> Optional[Changes]:
-        """Keeps an attribute removal off the edges of the OMOP vocabulary.
+        """Excludes the OMOP vocabulary edges from an attribute removal.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -500,7 +496,7 @@ class OmopPlugin(Plugin):
         return RemoveEdgeAttributes(kept_indices, removal.attribute_names)
 
     def pre_add_group(self, medrecord: MedRecord, addition: AddGroup) -> None:
-        """Refuses adding a group the plugin reserves.
+        """Refuses adding a group that the plugin reserves.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -511,7 +507,7 @@ class OmopPlugin(Plugin):
     def pre_remove_groups(
         self, medrecord: MedRecord, removal: RemoveGroups
     ) -> Optional[Changes]:
-        """Keeps a removal off the reserved groups.
+        """Excludes the reserved groups from a group removal.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -577,7 +573,7 @@ class OmopPlugin(Plugin):
         self._refuse_reserved_group(membership.group_index)
 
     def pre_clear(self, medrecord: MedRecord, clearing: Clear) -> Changes:
-        """Puts the OMOP vocabulary back into a cleared MedRecord.
+        """Adds the OMOP vocabulary back after the MedRecord is cleared.
 
         Args:
             medrecord (MedRecord): The MedRecord the change is applied to.
@@ -589,7 +585,7 @@ class OmopPlugin(Plugin):
         return [clearing, *self._vocabulary_changes()]
 
     def _vocabulary_changes(self) -> List[Change]:
-        """Builds the changes that put the vocabulary into a MedRecord.
+        """Builds the changes that add the vocabulary to a MedRecord.
 
         Returns:
             List[Change]: The changes that add the vocabulary nodes and edges,
@@ -607,10 +603,10 @@ class OmopPlugin(Plugin):
         return [*node_changes, *edge_changes]
 
     def _refuse_reserved_group(self, group_index: GroupIndex) -> None:
-        """Refuses a group the plugin reserves.
+        """Refuses a change to a group that the plugin reserves.
 
         Args:
-            group_index (GroupIndex): The group the change names.
+            group_index (GroupIndex): The group of the change.
 
         Raises:
             ValueError: If the plugin reserves the group.
@@ -625,8 +621,8 @@ class OmopPlugin(Plugin):
         """Drops the nodes that belong to the OMOP vocabulary.
 
         Args:
-            medrecord (MedRecord): The MedRecord holding the nodes.
-            node_indices (List[NodeIndex]): The nodes the change names.
+            medrecord (MedRecord): The MedRecord containing the nodes.
+            node_indices (List[NodeIndex]): The nodes of the change.
 
         Returns:
             List[NodeIndex]: The nodes that are not part of the vocabulary.
@@ -643,8 +639,8 @@ class OmopPlugin(Plugin):
         """Drops the edges that belong to the OMOP vocabulary.
 
         Args:
-            medrecord (MedRecord): The MedRecord holding the edges.
-            edge_indices (List[EdgeIndex]): The edges the change names.
+            medrecord (MedRecord): The MedRecord containing the edges.
+            edge_indices (List[EdgeIndex]): The edges of the change.
 
         Returns:
             List[EdgeIndex]: The edges that are not part of the vocabulary.

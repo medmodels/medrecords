@@ -94,68 +94,59 @@ medrecord.nodes().filter(mr.nodes().in_group("Patient")).attribute("age").mean()
 
 ## Evaluations
 
-An analytic is a class with one `compute` method that returns one value. Analytics are placed in groups, and groups in an evaluation:
+An evaluation describes an analysis once and runs it on any record. A run gives a report, which is read back in code, stored as JSON and printed as a PDF.
+
+The analysis is written as steps. `Inputs` stands for the record the evaluation runs on, `then` computes an analytic on the value of a step, and `each` computes one on the value of every key of a mapping. `Query` is the analytic that evaluates a query expression on the record, and `Function` makes an analytic of a plain function:
 
 ```python
-from medrecords.evaluation import Analytic, Evaluation, EvaluationGroup, read
-from medrecords.evaluation.catalogue import AttributeCounts, AttributeMean, ElementCount
+from statistics import mean
+
+from medrecords.evaluation import Evaluation, Function, Inputs, Query, Result, Section
 
 PATIENTS = mr.nodes().filter(mr.nodes().in_group("Patient"))
+BY_GENDER = PATIENTS.group_by(PATIENTS.attribute("gender"))
 
+record = Inputs[mr.MedRecord]()
+patients = record.then(Query(PATIENTS.count()))
+ages = record.then(Query(BY_GENDER.attribute("age").discard_index()))
+mean_age = ages.each(Function(mean))
 
-class OldestPatient(Analytic[mr.MedRecord, int]):
-    """The age of the oldest patient."""
-
-    def compute(self, medrecord: mr.MedRecord) -> int:
-        return read(medrecord.query(PATIENTS).attribute("age").max().evaluate(), int)
-
-
-evaluation = (
-    Evaluation[mr.MedRecord]("Practice snapshot")
-    .add_group(
-        "Demographics",
-        EvaluationGroup[mr.MedRecord]()
-        .add_analytic("Patients", ElementCount(PATIENTS))
-        .add_analytic("Mean age", AttributeMean("age", PATIENTS))
-        .add_analytic("Sex", AttributeCounts("gender", PATIENTS)),
-    )
-    .add_analytic("Oldest", OldestPatient())
+evaluation = Evaluation(
+    "Practice snapshot",
+    record,
+    [
+        Section(
+            "Demographics",
+            [
+                Result("Patients", patients),
+                Result("Mean age", mean_age, description="By gender."),
+            ],
+        ),
+    ],
 )
 ```
 
-The second type argument of `Analytic` is the type of the value `compute` returns. The report is read by name:
+`Result` puts the value of a step in the report under a name, and `Section` holds results and other sections under a heading. A value by key, like the mean age by gender, is shown as one table or chart with a column or series per key.
 
-```python
-report = evaluation.report(medrecord)
-
-report.group("Demographics").analytic("Patients").result  # 3
-report.group("Demographics").analytic("Mean age").result  # 57.666666666666664
-report.analytic("Oldest").result  # 71
-```
-
-A result is a number or a string, or one of `Table`, `Plot`, `Measurement`, `Assessment` and `Distribution`. `report.group("Demographics").analytic("Sex").result.to_polars()` gives
-
-```
-┌───────┬───────┬──────────┐
-│ value ┆ count ┆ share    │
-╞═══════╪═══════╪══════════╡
-│ F     ┆ 2     ┆ 0.666667 │
-│ M     ┆ 1     ┆ 0.333333 │
-└───────┴───────┴──────────┘
-```
-
-`medrecords.evaluation.catalogue` holds analytics for counts, attribute statistics, completeness, ranges and uniqueness. `add_group_over` and `add_group_over_each` run a group against something derived from the record, a cohort or one part per attribute value.
-
-JSON and PDF are exports:
+The report is read by step, from the run or from the stored file:
 
 ```python
 from medrecords.evaluation import Document, Report
 
-report.to_json("report.json")
-Report.from_json("report.json")
+report = evaluation.report(medrecord)
 
+report.to_json("report.json")
 Document(report).to_pdf("report.pdf")
+
+evaluation.read(report, patients)  # 3
+evaluation.read(Report.from_json("report.json"), mean_age)  # {'F': 54.5, 'M': 64}
 ```
+
+Nothing is computed while the steps are written. When the evaluation runs, every step is computed once, after the steps it reads, however many results use it. A step that raises does not end the run: the results that need it are recorded as not computed, the report keeps the exception, and every other result is computed.
+
+An analytic is a subclass of `Analytic[Input, Output]` with one `compute` method from one value to one value. `combine` makes one step of several, for an analytic that needs more than one value. A result holds a number or a string, one of the value kinds of `medrecords.evaluation` such as `Table`, `Counts`, `Histogram` or `Assessment`, or a mapping of these by key.
+
+`Section.by_key` makes a section for every key, `Layout` sets a section inline, in an appendix or leaves it out of the PDF, and `or_failure` and `failures` give the failures of steps as values that other steps can report on. `medrecords.evaluation.catalogue` holds analytics for histograms, ranked counts, limit checks and group sizes. The docstrings in `medrecords.evaluation` describe each of them.
 
 ## Roadmap
 

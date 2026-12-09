@@ -1,666 +1,558 @@
+import re
 import unittest
-from datetime import timedelta, timezone
-from typing import Dict, List, Mapping, Optional, Union
+from typing import Dict, List, Mapping, Sequence, Tuple
 
 import pytest
-from graphrecords import QueryError
-from graphrecords.types import Value
 
 from medrecords.evaluation._run import (
     OnFailure,
+    Partial,
+    Plan,
     ProgressArguments,
-    ProgressHandler,
     Run,
+    Scope,
+    cause_of,
 )
-from medrecords.evaluation.analytic import (
-    Analytic,
-    Derivation,
-    Detail,
+from medrecords.evaluation.analytic import Analytic, Function
+from medrecords.evaluation.entry import NotComputed
+from medrecords.evaluation.outline import Outline, Result, failures, reference
+from medrecords.evaluation.step import Inputs, Step, combine, constant
+
+from ._fixtures import (
+    Add,
+    Halves,
+    Raises,
+    Total,
+    TotalBelow,
+    Undescribed,
+    create_targets,
 )
-from medrecords.evaluation.entry import Failure, KeyedResult
-from medrecords.evaluation.findings import Findings
-from medrecords.evaluation.group import EvaluationGroup
-from medrecords.evaluation.placement import InGroup
-from medrecords.evaluation.report import Report
-from medrecords.medrecord import MedRecord
-
-NODE_NAMES = ("lorem", "ipsum", "dolor")
 
 
-def create_medrecord() -> MedRecord:
-    return (
-        MedRecord()
-        .add_nodes_in_group([("lorem", {}), ("ipsum", {}), ("dolor", {})], "Sit")
-        .add_edges([("lorem", "ipsum", {}), ("ipsum", "dolor", {})])
-    )
+class Heavy:
+    alive = 0
+    most_alive = 0
+
+    def __init__(self) -> None:
+        Heavy.alive += 1
+        Heavy.most_alive = max(Heavy.most_alive, Heavy.alive)
+
+    def __del__(self) -> None:
+        Heavy.alive -= 1
 
 
-def create_report(
-    group: EvaluationGroup[MedRecord],
-    on_failure: OnFailure = OnFailure.Record,
-    on_progress: Optional[ProgressHandler] = None,
-) -> Report:
-    return Run(on_failure, on_progress).report(
-        "amet", None, {}, group, create_medrecord()
-    )
+class Samples(Analytic[int, Heavy]):
+    def compute(self, value: int, /) -> Heavy:
+        return Heavy()
 
 
-class RaisingProgress:
-    def __call__(self, args: ProgressArguments) -> None:
-        msg = "laboris"
-        raise RuntimeError(msg)
+class Score(Analytic[Heavy, float]):
+    def compute(self, value: Heavy, /) -> float:
+        return 0.5
 
 
-class NodeCount(Analytic[MedRecord, int]):
-    def compute(self, medrecord: MedRecord) -> int:
-        return medrecord.node_count()
+class Mean(Analytic[Sequence[float], float]):
+    def compute(self, value: Sequence[float], /) -> float:
+        return sum(value) / len(value)
 
 
-class Counting(Analytic[MedRecord, int]):
+class Counting(Analytic[int, int]):
     def __init__(self) -> None:
         self.calls = 0
 
-    def compute(self, medrecord: MedRecord) -> int:
+    def compute(self, value: int, /) -> int:
         self.calls += 1
 
-        return medrecord.node_count()
+        return value
 
 
-class Raising(Analytic[MedRecord, int]):
-    def compute(self, medrecord: MedRecord) -> int:
-        msg = "consectetur"
-        raise ValueError(msg)
+class Spread(Analytic[int, Mapping[str, int]]):
+    def compute(self, value: int, /) -> Mapping[str, int]:
+        return {"a": value, "b": value + 1}
 
 
-class RaisingTitle(Analytic[MedRecord, int]):
-    def compute(self, medrecord: MedRecord) -> int:
-        return medrecord.node_count()
+def create_sections(
+    cohorts: Step[int], quantities: int
+) -> Tuple[List[Step[float]], List[Step[float]]]:
+    reported: List[Step[float]] = []
+    means: List[Step[float]] = []
 
-    def title(self) -> Optional[str]:
-        msg = "magna"
-        raise ValueError(msg)
+    for _ in range(4):
+        scores: List[Step[float]] = []
 
+        for _ in range(quantities):
+            samples = cohorts.then(Samples())
+            scores.append(samples.then(Score()))
+            reported.append(samples.then(Score()))
 
-class InBand(Analytic[MedRecord, Value]):
-    def compute(self, medrecord: MedRecord) -> Union[Value, QueryError]:
-        return QueryError("adipiscing")
+        means.append(combine(scores).then(Mean()))
 
-
-class Described(Analytic[MedRecord, int]):
-    def compute(self, medrecord: MedRecord) -> int:
-        return medrecord.edge_count()
-
-    def title(self) -> Optional[str]:
-        return "elit"
-
-    def description(self) -> Optional[str]:
-        return "tempor"
+    return reported, means
 
 
-class Parameterized(Analytic[MedRecord, int]):
-    def compute(self, medrecord: MedRecord) -> int:
-        return medrecord.node_count()
+def create_most_alive(quantities: int) -> int:
+    numbers = Inputs[int]()
+    reported, means = create_sections(numbers.then(Add(1)), quantities)
+    Heavy.alive = Heavy.most_alive = 0
 
-    def parameters(self) -> Mapping[str, Detail]:
-        return {"limit": 3, "groups": ("Sit", "Elit")}
+    Run(Plan(numbers, create_targets(*means, *reported)), 1, OnFailure.Record)
 
-
-class RaisingParameters(Analytic[MedRecord, int]):
-    def compute(self, medrecord: MedRecord) -> int:
-        return medrecord.node_count()
-
-    def parameters(self) -> Mapping[str, Detail]:
-        msg = "eiusmod"
-        raise ValueError(msg)
+    return Heavy.most_alive
 
 
-class FirstNode(Derivation[MedRecord, MedRecord]):
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def derive(self, medrecord: MedRecord) -> MedRecord:
-        self.calls += 1
-
-        return medrecord.keep_nodes(["lorem"])
-
-    def parameters(self) -> Mapping[str, Detail]:
-        return {"node": "lorem", "kept": ("lorem",)}
-
-    def summarize(self, derived: MedRecord) -> Mapping[str, Detail]:
-        return {"kept": derived.node_count()}
+class TestCauseOf(unittest.TestCase):
+    def test_cause_of(self) -> None:
+        assert cause_of(NotComputed(1)) == NotComputed(1)
+        assert cause_of(Partial({"a": 1, "b": NotComputed(2, ("b",))})) == NotComputed(
+            2, ("b",)
+        )
+        assert cause_of(
+            Partial({"a": 1, "b": Partial({"c": NotComputed(3, ("b", "c"))})})
+        ) == NotComputed(3, ("b", "c"))
 
 
-class RaisingSummary(Derivation[MedRecord, MedRecord]):
-    def derive(self, medrecord: MedRecord) -> MedRecord:
-        return medrecord
+class TestPlan(unittest.TestCase):
+    def test_init(self) -> None:
+        numbers = Inputs[int]()
+        added = numbers.then(Add(1))
+        plan = Plan(numbers, create_targets(added, added))
 
-    def parameters(self) -> Mapping[str, Detail]:
-        return {"seed": 7}
+        assert plan.targets == [added]
+        assert plan.steps == [numbers, added]
+        assert plan.registered == [numbers, added]
+        assert plan.analytics == [added]
 
-    def summarize(self, derived: MedRecord) -> Mapping[str, Detail]:
-        msg = "tempor"
-        raise ValueError(msg)
+    def test_invalid_init(self) -> None:
+        numbers = Inputs[Sequence[int]]()
+        leaked: List[Step[Sequence[int]]] = []
 
+        def leaking(half: Step[Sequence[int]]) -> Step[int]:
+            leaked.append(half)
 
-class RaisingDerivation(Derivation[MedRecord, MedRecord]):
-    def derive(self, medrecord: MedRecord) -> MedRecord:
-        msg = "incididunt"
-        raise ValueError(msg)
+            return half.then(Total())
 
+        totals = numbers.then(Halves()).each(leaking)
 
-class RaisingDerivationParameters(Derivation[MedRecord, MedRecord]):
-    def derive(self, medrecord: MedRecord) -> MedRecord:
-        return medrecord
+        with pytest.raises(
+            ValueError,
+            match=re.escape("lorem reads a step made inside an each outside it"),
+        ):
+            Plan(numbers, {leaked[0].then(Total()): "lorem"})
 
-    def parameters(self) -> Mapping[str, Detail]:
-        msg = "veniam"
-        raise ValueError(msg)
+        with pytest.raises(
+            ValueError,
+            match=re.escape("ipsum reads a step made inside an each outside it"),
+        ):
+            Plan(numbers, {totals: "lorem", leaked[0].then(Total()): "ipsum"})
 
+        with pytest.raises(
+            ValueError,
+            match=re.escape("lorem comes from other inputs than the ones it is"),
+        ):
+            Plan(Inputs[Sequence[int]](), {numbers.then(Total()): "lorem"})
 
-class ByNode(Derivation[MedRecord, Mapping[Value, MedRecord]]):
-    def derive(self, medrecord: MedRecord) -> Dict[Value, MedRecord]:
-        return {name: medrecord.keep_nodes([name]) for name in NODE_NAMES}
+    def test_reads(self) -> None:
+        numbers = Inputs[int]()
+        added = numbers.then(Add(1))
+        tolerated = added.or_failure()
+        joined = combine(numbers, tolerated)
+        plan = Plan(numbers, create_targets(joined))
 
+        assert plan.sources(joined) == [numbers, tolerated]
+        assert plan.made_from(tolerated) == [added]
+        assert plan.made_from(joined) == [added]
+        assert plan.made_from(numbers) == []
 
-class RaisingKeys(Derivation[MedRecord, Mapping[Value, MedRecord]]):
-    def derive(self, medrecord: MedRecord) -> Dict[Value, MedRecord]:
-        msg = "labore"
-        raise ValueError(msg)
+    def test_failures(self) -> None:
+        numbers = Inputs[int]()
+        added = numbers.then(Add(1))
+        failed = failures(Result("added", added))
+        counted = failed.then(Function(len))
+        plan = Plan(numbers, create_targets(counted))
 
+        assert plan.sources(failed) == [added]
+        assert plan.made_from(failed) == []
+        assert plan.computed_from(counted) == []
 
-class NoKeys(Derivation[MedRecord, Mapping[Value, MedRecord]]):
-    def derive(self, medrecord: MedRecord) -> Dict[Value, MedRecord]:
-        return {}
+    def test_analytic(self) -> None:
+        numbers = Inputs[int]()
+        analytic = Add(1)
+        added = numbers.then(analytic)
+        plan = Plan(numbers, create_targets(added))
 
+        assert plan.analytic_of(added) is analytic
+        assert plan.made_from(added) == [added]
+        assert plan.computed_from(added) == []
 
-class RaisingOnSmall(Analytic[MedRecord, int]):
-    def compute(self, medrecord: MedRecord) -> int:
-        if medrecord.node_count() < 2:
-            msg = "ullamco"
-            raise ValueError(msg)
+    def test_each(self) -> None:
+        numbers = Inputs[Sequence[int]]()
+        halves = numbers.then(Halves())
+        totals = halves.each(Total())
+        plan = Plan(numbers, create_targets(totals))
+        total = plan.analytics[1]
 
-        return medrecord.node_count()
+        assert plan.steps == [numbers, halves, totals]
+        assert len(plan.registered) == 5
+        assert plan.made_from(totals) == [total]
+        assert plan.computed_from(total) == [halves]
+        assert plan.enclosing_items(totals) == frozenset()
+        assert len(plan.enclosing_items(total)) == 1
 
+    def test_sources(self) -> None:
+        numbers = Inputs[Sequence[int]]()
+        halves = numbers.then(Halves())
+        limit = numbers.then(Total())
+        outside = halves.each(
+            lambda half: combine(half.then(Total()), limit).then(Function(sum))
+        )
+        plan = Plan(numbers, create_targets(outside))
 
-class FailingOnSmall(Derivation[MedRecord, MedRecord]):
-    def derive(self, medrecord: MedRecord) -> MedRecord:
-        if medrecord.node_count() < 2:
-            msg = "aliquip"
-            raise ValueError(msg)
+        assert plan.sources(outside) == [halves, limit]
+        assert plan.sources(halves) == [numbers]
 
-        return medrecord.keep_nodes(["lorem"])
+    def test_readers(self) -> None:
+        numbers = Inputs[int]()
+        first, second = numbers.then(Add(1)), numbers.then(Add(2))
+        plan = Plan(numbers, create_targets(second, first))
 
-    def summarize(self, derived: MedRecord) -> Mapping[str, Detail]:
-        return {"kept": derived.node_count()}
+        assert plan.readers(numbers) == [second, first]
+        assert plan.readers(first) == []
 
+    def test_made_from(self) -> None:
+        numbers = Inputs[Sequence[int]]()
+        halves = numbers.then(Halves())
+        limit = numbers.then(Total())
+        inner: List[Step[int]] = []
 
-class Halves(Derivation[MedRecord, Mapping[Value, MedRecord]]):
-    def derive(self, medrecord: MedRecord) -> Dict[Value, MedRecord]:
-        return {
-            "first": medrecord.keep_nodes(["lorem", "ipsum"]),
-            "second": medrecord.keep_nodes(["dolor"]),
-        }
+        def joined(half: Step[Sequence[int]]) -> Step[Tuple[int, int]]:
+            inner.append(half.then(Total()))
 
+            return combine(limit, inner[0])
 
-class Found(Analytic[Findings[InGroup], str]):
-    def compute(self, findings: Findings[InGroup]) -> str:
-        ints = len(list(findings.each(int)))
-        failures = len(list(findings.failures()))
+        totals = halves.each(Total())
+        pairs = halves.each(joined)
+        tolerated = combine(limit, numbers).or_failure()
+        counted = combine(limit, constant(1), limit.then(Function(str))).then(
+            Function(len)
+        )
+        placed = reference(Result("limit", limit))
+        plan = Plan(numbers, create_targets(totals, pairs, tolerated, counted, placed))
+        total = plan.analytics[1]
 
-        return f"{ints} ints, {failures} failures"
-
-
-class RaisingConclusion(Analytic[Findings[InGroup], int]):
-    def compute(self, findings: Findings[InGroup]) -> int:
-        msg = "pariatur"
-        raise ValueError(msg)
-
-
-class ToNone(Derivation[MedRecord, None]):
-    def derive(self, medrecord: MedRecord) -> None:
-        return None
-
-
-class Nothing(Analytic[None, int]):
-    def compute(self, nothing: None) -> int:
-        return 0
-
-
-class TitledHalves(Derivation[MedRecord, Mapping[Value, MedRecord]]):
-    def derive(self, medrecord: MedRecord) -> Dict[Value, MedRecord]:
-        return {"first": medrecord, "second": medrecord}
-
-    def titles(
-        self, medrecord: MedRecord, derived: Mapping[Value, MedRecord], /
-    ) -> Mapping[Value, str]:
-        return {"first": f"First of {medrecord.node_count()}", "third": "Third"}
-
-
-class UntitledHalves(TitledHalves):
-    def titles(
-        self, medrecord: MedRecord, derived: Mapping[Value, MedRecord], /
-    ) -> Mapping[Value, str]:
-        msg = "nisi"
-        raise ValueError(msg)
-
-
-class Sizes(Derivation[MedRecord, Mapping[Value, MedRecord]]):
-    def derive(self, medrecord: MedRecord) -> Dict[Value, MedRecord]:
-        return {"all": medrecord, "one": medrecord.keep_nodes(["lorem"])}
+        assert plan.made_from(totals) == [total]
+        assert plan.made_from(pairs) == [limit, inner[0]]
+        assert plan.computed_from(inner[0]) == [halves]
+        assert plan.made_from(tolerated) == [limit]
+        assert plan.made_from(placed) == []
+        assert plan.computed_from(counted) == [limit, plan.analytics[-2]]
 
 
 class TestRun(unittest.TestCase):
-    def test_report(self) -> None:
-        progress: List[ProgressArguments] = []
-        derivation = FirstNode()
-        group = (
-            EvaluationGroup[MedRecord]()
-            .add_conclusion("found", Found())
-            .add_analytic("count", NodeCount())
-            .add_analytic("described", Described())
-            .add_analytic("parameterized", Parameterized())
-            .add_group_over(
-                "first",
-                derivation,
-                EvaluationGroup[MedRecord]()
-                .add_analytic("count", NodeCount())
-                .add_analytic(
-                    "edges", Described(), title="consectetur", description="magna"
+    def test_init(self) -> None:
+        numbers = Inputs[int]()
+        added = numbers.then(Add(1))
+        plan = Plan(numbers, create_targets(added))
+        run = Run(plan, 1, OnFailure.Record)
+
+        assert run.plan is plan
+        assert run.inputs == 1
+        assert run.outcome(added) == 2
+
+    def test_order(self) -> None:
+        numbers = Inputs[int]()
+        first = numbers.then(Add(1))
+        second = numbers.then(Add(2))
+        after_first = first.then(Add(10))
+        both = combine(after_first, second).then(Function(sum, "sum"))
+        last = second.then(Add(20))
+        order: List[Tuple[str, int, int]] = []
+
+        def record(arguments: ProgressArguments) -> None:
+            order.append(
+                (
+                    arguments["finished"].analytic,
+                    arguments["completed"],
+                    arguments["total"],
                 )
-                .add_group(
-                    "nested",
-                    EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-                ),
             )
-            .add_group_over_each(
-                "nodes",
-                ByNode(),
-                EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-            )
-            .add_group_over_each(
-                "none",
-                NoKeys(),
-                EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-            )
+
+        run = Run(
+            Plan(numbers, create_targets(both, last, first)),
+            1,
+            OnFailure.Record,
+            on_progress=record,
         )
 
-        report = create_report(group, on_progress=progress.append)
-
-        assert report.name == "amet"
-        assert [entry.name for entry in report.entries] == [
-            "found",
-            "count",
-            "described",
-            "parameterized",
-            "first",
-            "nodes",
-            "none",
-        ]
-        assert report.analytic("found").result == "9 ints, 0 failures"
-        assert report.analytic("found").duration.total_seconds() > 0
-        assert report.analytic("count").result == 3
-        assert report.analytic("count").title == "count"
-        assert report.analytic("described").title == "elit"
-        assert report.analytic("described").description == "tempor"
-        assert report.group("first").analytic("edges").title == "consectetur"
-        assert report.group("first").analytic("edges").description == "magna"
-        assert report.analytic("parameterized").parameters == {
-            "limit": 3,
-            "groups": ["Sit", "Elit"],
-        }
-        assert report.started_at.tzinfo is timezone.utc
-        assert report.duration.total_seconds() > 0
-
-        first = report.group("first")
-        assert derivation.calls == 1
-        assert first.derivation is not None
-        assert first.derivation.failure is None
-        assert first.derivation.parameters == {"node": "lorem", "kept": ["lorem"]}
-        assert first.derivation.summary == {"kept": 1}
-        assert first.analytic("count").result == 1
-        assert first.analytic("edges").result == 0
-        assert first.group("nested").analytic("count").result == 1
-        assert first.group("nested").derivation is None
-
-        keyed = report.group("nodes")
-        assert keyed.derivation is not None
-        assert keyed.derivation.failure is None
-        assert [entry.name for entry in keyed.entries] == ["lorem", "ipsum", "dolor"]
-        assert keyed.group("ipsum").derivation is None
-        assert keyed.group("ipsum").analytic("count").result == 1
-        assert report.group("none").entries == []
-        assert report.group("none").derivation is not None
-
-        assert [args["completed"] for args in progress] == list(range(1, 11))
-        assert [args["path"] for args in progress] == [
-            ("count",),
-            ("described",),
-            ("parameterized",),
-            ("first", "count"),
-            ("first", "edges"),
-            ("first", "nested", "count"),
-            ("nodes", "lorem", "count"),
-            ("nodes", "ipsum", "count"),
-            ("nodes", "dolor", "count"),
-            ("found",),
-        ]
-        assert progress[0]["finished"].result == 3
-
-        empty = create_report(EvaluationGroup[MedRecord]())
-        assert empty.entries == []
-        assert empty.duration.total_seconds() > 0
-
-        progress.clear()
-        across = create_report(
-            EvaluationGroup[MedRecord]()
-            .add_group_across(
-                "halves",
-                Halves(),
-                EvaluationGroup[MedRecord]()
-                .add_analytic("count", NodeCount())
-                .add_analytic("described", Described())
-                .add_analytic("parameterized", Parameterized())
-                .add_analytic("raising", RaisingOnSmall())
-                .add_analytic("untitled", RaisingTitle())
-                .add_group_over(
-                    "first",
-                    FailingOnSmall(),
-                    EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-                ),
-            )
-            .add_group_across(
-                "none",
-                NoKeys(),
-                EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-            ),
-            on_progress=progress.append,
-        )
-
-        halves = across.group("halves")
-        assert halves.derivation is not None
-        count = halves.keyed_analytic("count")
-        assert count.title == "count"
-        assert count.keys == ["first", "second"]
-        assert count.result("first") == 2
-        assert count.result("second") == 1
-        assert halves.keyed_analytic("described").title == "elit"
-        assert halves.keyed_analytic("described").description == "tempor"
-        assert halves.keyed_analytic("parameterized").parameters == {
-            "limit": 3,
-            "groups": ["Sit", "Elit"],
-        }
-        raising = halves.keyed_analytic("raising")
-        assert raising.result("first") == 2
-        second = raising.result("second")
-        assert isinstance(second, Failure)
-        assert second.message == "ullamco"
-        untitled = halves.keyed_analytic("untitled")
-        assert untitled.title == "untitled"
-        assert all(isinstance(keyed.result, Failure) for keyed in untitled.results)
-        assert all(keyed.duration == timedelta() for keyed in untitled.results)
-        first = halves.keyed_group("first")
-        assert list(first.derivations) == ["first", "second"]
-        assert first.derivations["first"].summary == {"kept": 1}
-        assert isinstance(first.derivations["second"].failure, Failure)
-        assert first.derivations["second"].failure.message == "aliquip"
-        assert first.keyed_analytic("count").keys == ["first"]
-        none = across.group("none")
-        assert none.derivation is not None
-        assert none.keyed_analytic("count").results == []
-
-        assert [args["completed"] for args in progress] == list(range(1, 12))
-        assert [args["path"] for args in progress] == [
-            ("halves", "count"),
-            ("halves", "count"),
-            ("halves", "described"),
-            ("halves", "described"),
-            ("halves", "parameterized"),
-            ("halves", "parameterized"),
-            ("halves", "raising"),
-            ("halves", "raising"),
-            ("halves", "untitled"),
-            ("halves", "untitled"),
-            ("halves", "first", "count"),
-        ]
+        assert [run.outcome(step) for step in (first, both, last)] == [2, 15, 23]
+        assert [completed for _, completed, _ in order] == [1, 2, 3, 4, 5]
+        assert [total for _, _, total in order] == [5, 5, 5, 5, 5]
         assert [
-            args["finished"].key
-            for args in progress
-            if isinstance(args["finished"], KeyedResult)
-        ] == ["first", "second"] * 5 + ["first"]
+            parameters["amount"] if parameters else None
+            for parameters in (step.parameters for step in run.steps())
+        ] == [1, 10, 2, None, 20]
+        assert [step.inputs for step in run.steps()] == [[], [0], [], [1, 2], [2]]
+        assert order[3][0] == "sum"
+        assert order[4][0].endswith("._fixtures.Add")
 
-    def test_report_titles(self) -> None:
-        inner = EvaluationGroup[MedRecord]().add_analytic("count", NodeCount())
-        group = (
-            EvaluationGroup[MedRecord]()
-            .add_group_over_each("titled", TitledHalves(), inner)
-            .add_group_over_each("untitled", UntitledHalves(), inner)
-            .add_group_across(
-                "sizes",
-                Sizes(),
-                EvaluationGroup[MedRecord]()
-                .add_group_over_each("titled", TitledHalves(), inner)
-                .add_group_over_each("untitled", UntitledHalves(), inner),
+    def test_progress_with_skipped_steps(self) -> None:
+        numbers = Inputs[Sequence[int]]()
+        failing = numbers.then(Raises())
+        after = failing.then(Add(1))
+        per_half = numbers.then(Halves()).each(TotalBelow(5))
+        empty = numbers.then(Function(lambda _: {})).each(Total())
+        seen: List[ProgressArguments] = []
+
+        Run(
+            Plan(numbers, create_targets(after, per_half, empty)),
+            [1, 2, 3, 4],
+            OnFailure.Record,
+            on_progress=seen.append,
+        )
+
+        assert [arguments["keys"] for arguments in seen] == [
+            (),
+            (),
+            ("low",),
+            ("high",),
+            (),
+            (),
+            (),
+        ]
+        assert [len(arguments["finished"].runs) for arguments in seen] == [
+            1,
+            1,
+            1,
+            1,
+            1,
+            0,
+            0,
+        ]
+        assert [arguments["completed"] for arguments in seen] == [1, 2, 3, 3, 4, 5, 6]
+        assert {arguments["total"] for arguments in seen} == {6}
+
+    def test_dropped_values(self) -> None:
+        assert create_most_alive(5) <= 2
+        assert create_most_alive(20) <= 2
+
+    def test_outline(self) -> None:
+        numbers = Inputs[int]()
+        result = Result("count", numbers.then(Add(1)))
+        outline = Outline([result])
+        plan = Plan(numbers, outline.steps())
+
+        assert Run(plan, 1, OnFailure.Record, outline=outline).outline is outline
+
+    def test_invalid_outline(self) -> None:
+        numbers = Inputs[int]()
+
+        with pytest.raises(
+            ValueError,
+            match=re.escape("a step that reads an outline is computed outside"),
+        ):
+            numbers.compute(reference(Result("count", numbers)), 1)
+
+    def test_exception(self) -> None:
+        numbers = Inputs[Sequence[int]]()
+        failing = numbers.then(Raises())
+        totals = numbers.then(Halves()).each(TotalBelow(5))
+        plan = Plan(numbers, create_targets(failing, totals))
+        run = Run(plan, [1, 2, 3, 4], OnFailure.Record, keep_exceptions=True)
+        outcome = run.outcome(totals)
+
+        assert run.outcome(failing) == NotComputed(0)
+        assert str(run.exception(NotComputed(0))) == "sit"
+        assert isinstance(outcome, Partial)
+        assert str(run.exception(cause_of(outcome))) == "7 is not below 5"
+
+        with pytest.raises(KeyError):
+            Run(plan, [1, 2, 3, 4], OnFailure.Record).exception(NotComputed(0))
+
+    def test_made_from(self) -> None:
+        numbers = Inputs[int]()
+        first, second = numbers.then(Add(1)), numbers.then(Add(2))
+        joined = combine(first, second)
+        run = Run(
+            Plan(numbers, create_targets(joined, first.or_failure())),
+            1,
+            OnFailure.Record,
+        )
+
+        assert run.made_from(first) == [0]
+        assert run.made_from(joined) == [0, 1]
+        assert run.made_from(numbers) == []
+        assert run.name(1).endswith("._fixtures.Add")
+
+    def test_failure(self) -> None:
+        numbers = Inputs[int]()
+        failing = numbers.then(Raises())
+        after = failing.then(Add(1))
+        tolerated = after.or_failure()
+        seen: List[ProgressArguments] = []
+        run = Run(
+            Plan(numbers, create_targets(after, tolerated)),
+            1,
+            OnFailure.Record,
+            on_progress=seen.append,
+        )
+
+        assert run.outcome(after) == NotComputed(0)
+        assert run.failure(NotComputed(0)).message == "sit"
+        assert run.outcome(tolerated) == run.failure(NotComputed(0))
+        assert [len(step.runs) for step in run.steps()] == [1, 0]
+        assert run.steps()[0].runs[0].failure == run.failure(NotComputed(0))
+        assert seen[0]["finished"] == run.steps()[0]
+        assert seen[0]["keys"] == ()
+
+    def test_raised_failure(self) -> None:
+        numbers = Inputs[int]()
+
+        with pytest.raises(ValueError, match="sit"):
+            Run(
+                Plan(numbers, create_targets(numbers.then(Raises()))),
+                1,
+                OnFailure.Raise,
             )
-        )
 
-        report = Run(OnFailure.Record, None).report(
-            "amet", None, {"seed": 7}, group, create_medrecord()
-        )
+    def test_undescribed(self) -> None:
+        numbers = Inputs[int]()
+        undescribed = numbers.then(Undescribed())
+        run = Run(Plan(numbers, create_targets(undescribed)), 1, OnFailure.Record)
 
-        assert report.parameters == {"seed": 7}
-        assert [entry.title for entry in report.group("titled").entries] == [
-            "First of 3",
-            "second",
+        assert run.outcome(undescribed) == NotComputed(0)
+        assert run.failure(NotComputed(0)).message == "amet"
+        assert run.steps()[0].parameters == {}
+        assert Undescribed().compute(1) == 1
+
+    def test_compute(self) -> None:
+        numbers = Inputs[int]()
+        added = numbers.then(Add(1))
+        run = Run(Plan(numbers, create_targets(added)), 1, OnFailure.Record)
+
+        assert run.compute(added, Add(5), 1, ("real",)) == 6
+        assert [one.keys for one in run.steps()[0].runs] == [(), ("real",)]
+
+
+class TestScope(unittest.TestCase):
+    def test_each(self) -> None:
+        numbers = Inputs[Sequence[int]]()
+        totals = numbers.then(Halves()).each(TotalBelow(5))
+        tolerated = totals.or_failure()
+        after = totals.then(Function(len))
+        run = Run(
+            Plan(numbers, create_targets(totals, tolerated, after)),
+            [1, 2, 3, 4],
+            OnFailure.Record,
+        )
+        outcome = run.outcome(totals)
+
+        assert isinstance(outcome, Partial)
+        assert outcome.outcomes == {"low": 3, "high": NotComputed(1, ("high",))}
+        assert run.outcome(after) == NotComputed(1, ("high",))
+        assert run.outcome(tolerated) == run.failure(NotComputed(1, ("high",)))
+        assert Run(
+            Plan(numbers, create_targets(totals)), [1, 2], OnFailure.Record
+        ).outcome(totals) == {"low": 1, "high": 2}
+
+    def test_each_inside_each(self) -> None:
+        numbers = Inputs[int]()
+        counting = Counting()
+        outer_only: Dict[str, Step[int]] = {}
+
+        def inner(outer: Step[int]) -> Step[Mapping[str, int]]:
+            outer_only["step"] = outer.then(counting)
+
+            return outer.then(Spread()).each(
+                lambda item: combine(item, outer_only["step"]).then(Function(sum))
+            )
+
+        nested = numbers.then(Spread()).each(inner)
+        run = Run(Plan(numbers, create_targets(nested)), 1, OnFailure.Record)
+
+        assert run.outcome(nested) == {"a": {"a": 2, "b": 3}, "b": {"a": 4, "b": 5}}
+        assert counting.calls == 2
+        assert [one.keys for one in run.steps()[-1].runs] == [
+            ("a", "a"),
+            ("a", "b"),
+            ("b", "a"),
+            ("b", "b"),
         ]
 
-        untitled = report.group("untitled")
-
-        assert untitled.entries == []
-        assert untitled.derivation is not None
-        assert untitled.derivation.failure is not None
-        assert untitled.derivation.failure.message == "nisi"
-
-        sizes = report.group("sizes")
-
-        assert [entry.title for entry in sizes.keyed_group("titled").entries] == [
-            "First of 3",
-            "second",
-        ]
-        assert sizes.keyed_group("untitled").entries == []
-        assert list(sizes.keyed_group("untitled").derivations) == ["all", "one"]
-
-        with pytest.raises(ValueError, match="nisi"):
-            Run(OnFailure.Raise, None).report(
-                "amet", None, {}, group, create_medrecord()
-            )
-
-    def test_report_over_none(self) -> None:
-        group = EvaluationGroup[MedRecord]().add_group_over(
-            "none", ToNone(), EvaluationGroup[None]().add_analytic("nothing", Nothing())
+    def test_each_after_each(self) -> None:
+        numbers = Inputs[Sequence[int]]()
+        halves = numbers.then(Halves())
+        twice = halves.each(TotalBelow(5)).each(Add(1))
+        three_times = twice.each(Add(2))
+        after = three_times.then(Function(len))
+        run = Run(
+            Plan(numbers, create_targets(twice, three_times, after)),
+            [1, 2, 3, 4],
+            OnFailure.Record,
         )
+        cause = NotComputed(1, ("high",))
+        twice_outcome = run.outcome(twice)
+        three_times_outcome = run.outcome(three_times)
 
-        report = create_report(group)
+        assert isinstance(twice_outcome, Partial)
+        assert twice_outcome.outcomes == {"low": 4, "high": cause}
+        assert isinstance(three_times_outcome, Partial)
+        assert three_times_outcome.outcomes == {"low": 6, "high": cause}
+        assert run.outcome(after) == cause
 
-        none = report.group("none")
-        assert none.derivation is not None
-        assert none.derivation.failure is None
-        assert none.analytic("nothing").result == 0
-
-    def test_invalid_report(self) -> None:
-        group = (
-            EvaluationGroup[MedRecord]()
-            .add_analytic("raising", Raising())
-            .add_analytic("in_band", InBand())
-            .add_analytic("untitled", RaisingTitle())
-            .add_analytic("unparameterized", RaisingParameters())
-            .add_analytic("count", NodeCount())
-            .add_group_over(
-                "failing",
-                RaisingDerivation(),
-                EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-            )
-            .add_group_over(
-                "unsummarized",
-                RaisingSummary(),
-                EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-            )
-            .add_group_over(
-                "unparameterized_group",
-                RaisingDerivationParameters(),
-                EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-            )
-            .add_group_over_each(
-                "failing_keys",
-                RaisingKeys(),
-                EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-            )
-            .add_conclusion("concluding", RaisingConclusion())
+    def test_each_after_each_as_one_each(self) -> None:
+        numbers = Inputs[Sequence[int]]()
+        halves = numbers.then(Halves())
+        chained = halves.each(TotalBelow(5)).each(Add(1))
+        numbers_at_once = Inputs[Sequence[int]]()
+        at_once = numbers_at_once.then(Halves()).each(
+            lambda half: half.then(TotalBelow(5)).then(Add(1))
         )
+        chained_outcome = Run(
+            Plan(numbers, create_targets(chained)), [1, 2, 3, 4], OnFailure.Record
+        ).outcome(chained)
+        at_once_outcome = Run(
+            Plan(numbers_at_once, create_targets(at_once)),
+            [1, 2, 3, 4],
+            OnFailure.Record,
+        ).outcome(at_once)
 
-        report = create_report(group)
+        assert isinstance(chained_outcome, Partial)
+        assert isinstance(at_once_outcome, Partial)
+        assert chained_outcome.outcomes == at_once_outcome.outcomes
 
-        concluding = report.analytic("concluding").result
-        assert isinstance(concluding, Failure)
-        assert concluding.message == "pariatur"
-        raising = report.analytic("raising").result
-        assert isinstance(raising, Failure)
-        assert raising.exception_type == "builtins.ValueError"
-        assert raising.message == "consectetur"
-        assert "ValueError: consectetur" in raising.traceback
-        in_band = report.analytic("in_band").result
-        assert isinstance(in_band, Failure)
-        assert in_band.exception_type.endswith("QueryError")
-        assert in_band.message == "adipiscing"
-        untitled = report.analytic("untitled").result
-        assert isinstance(untitled, Failure)
-        assert untitled.message == "magna"
-        assert report.analytic("untitled").duration.total_seconds() == 0
-        unparameterized = report.analytic("unparameterized").result
-        assert isinstance(unparameterized, Failure)
-        assert unparameterized.message == "eiusmod"
-        assert report.analytic("unparameterized").parameters == {}
-        assert report.analytic("count").result == 3
-        failing = report.group("failing")
-        assert failing.derivation is not None
-        assert isinstance(failing.derivation.failure, Failure)
-        assert failing.derivation.failure.message == "incididunt"
-        assert failing.entries == []
-        unsummarized = report.group("unsummarized")
-        assert unsummarized.derivation is not None
-        assert isinstance(unsummarized.derivation.failure, Failure)
-        assert unsummarized.derivation.failure.message == "tempor"
-        assert unsummarized.derivation.parameters == {"seed": 7}
-        assert unsummarized.derivation.summary == {}
-        assert unsummarized.entries == []
-        unparameterized_group = report.group("unparameterized_group")
-        assert unparameterized_group.derivation is not None
-        assert isinstance(unparameterized_group.derivation.failure, Failure)
-        assert unparameterized_group.derivation.failure.message == "veniam"
-        failing_keys = report.group("failing_keys")
-        assert failing_keys.derivation is not None
-        assert isinstance(failing_keys.derivation.failure, Failure)
-        assert failing_keys.entries == []
-        assert RaisingTitle().compute(create_medrecord()) == 3
-        assert RaisingParameters().compute(create_medrecord()) == 3
-        assert (
-            RaisingDerivationParameters().derive(create_medrecord()).node_count() == 3
+    def test_each_after_nested_each(self) -> None:
+        numbers = Inputs[Mapping[str, Sequence[int]]]()
+        nested = numbers.each(lambda part: part.then(Halves()).each(TotalBelow(5)))
+        added = nested.each(lambda inner: inner.each(Add(1)))
+        after = added.then(Function(len))
+        run = Run(
+            Plan(numbers, create_targets(added, after)),
+            {"a": [1, 2], "b": [3, 6]},
+            OnFailure.Record,
         )
+        cause = NotComputed(1, ("b", "high"))
+        outcome = run.outcome(added)
 
-        counting = Counting()
-        strict = (
-            EvaluationGroup[MedRecord]()
-            .add_analytic("raising", Raising())
-            .add_analytic("counting", counting)
-        )
+        assert isinstance(outcome, Partial)
+        assert outcome.outcomes["a"] == {"low": 2, "high": 3}
 
-        assert create_report(strict).analytic("counting").result == 3
-        assert counting.calls == 1
+        inner = outcome.outcomes["b"]
 
-        with pytest.raises(ValueError, match="consectetur"):
-            create_report(strict, on_failure=OnFailure.Raise)
+        assert isinstance(inner, Partial)
+        assert inner.outcomes == {"low": 4, "high": cause}
+        assert run.outcome(after) == cause
 
-        assert counting.calls == 1
+    def test_each_without_mapping(self) -> None:
+        numbers = Inputs[int]()
+        added = numbers.then(Raises()).then(Spread()).each(Add(1))
+        run = Run(Plan(numbers, create_targets(added)), 1, OnFailure.Record)
 
-        unsummarized_only = EvaluationGroup[MedRecord]().add_group_over(
-            "unsummarized",
-            RaisingSummary(),
-            EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-        )
+        assert run.outcome(added) == NotComputed(0)
 
-        with pytest.raises(ValueError, match="tempor"):
-            create_report(unsummarized_only, on_failure=OnFailure.Raise)
+    def test_run(self) -> None:
+        numbers = Inputs[int]()
+        run = Run(Plan(numbers, create_targets(numbers)), 1, OnFailure.Record)
 
-        keyed_only = EvaluationGroup[MedRecord]().add_group_over_each(
-            "failing_keys",
-            RaisingKeys(),
-            EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-        )
-
-        with pytest.raises(ValueError, match="labore"):
-            create_report(keyed_only, on_failure=OnFailure.Raise)
-
-        with pytest.raises(RuntimeError, match="laboris"):
-            create_report(
-                EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-                on_progress=RaisingProgress(),
-            )
-
-        with pytest.raises(ValueError, match="pariatur"):
-            create_report(
-                EvaluationGroup[MedRecord]().add_conclusion(
-                    "concluding", RaisingConclusion()
-                ),
-                on_failure=OnFailure.Raise,
-            )
-
-        counting = Counting()
-        across = EvaluationGroup[MedRecord]().add_group_across(
-            "halves",
-            Halves(),
-            EvaluationGroup[MedRecord]()
-            .add_analytic("in_band", InBand())
-            .add_analytic("raising", RaisingOnSmall())
-            .add_analytic("counting", counting),
-        )
-
-        halves = create_report(across).group("halves")
-        in_band = halves.keyed_analytic("in_band").result("first")
-        assert isinstance(in_band, Failure)
-        assert in_band.exception_type.endswith("QueryError")
-        assert in_band.message == "adipiscing"
-        assert halves.keyed_analytic("counting").keys == ["first", "second"]
-        assert counting.calls == 2
-
-        with pytest.raises(QueryError, match="adipiscing"):
-            create_report(across, on_failure=OnFailure.Raise)
-
-        assert counting.calls == 2
-
-        with pytest.raises(ValueError, match="magna"):
-            create_report(
-                EvaluationGroup[MedRecord]().add_group_across(
-                    "halves",
-                    Halves(),
-                    EvaluationGroup[MedRecord]().add_analytic(
-                        "untitled", RaisingTitle()
-                    ),
-                ),
-                on_failure=OnFailure.Raise,
-            )
-
-        with pytest.raises(ValueError, match="aliquip"):
-            create_report(
-                EvaluationGroup[MedRecord]().add_group_across(
-                    "halves",
-                    Halves(),
-                    EvaluationGroup[MedRecord]().add_group_over(
-                        "first",
-                        FailingOnSmall(),
-                        EvaluationGroup[MedRecord]().add_analytic("count", NodeCount()),
-                    ),
-                ),
-                on_failure=OnFailure.Raise,
-            )
+        assert Scope(run, {}).run is run
 
 
 if __name__ == "__main__":

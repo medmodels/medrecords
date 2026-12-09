@@ -2,7 +2,7 @@
 
 The `medrecord` module provides a comprehensive interface for managing medical records
 using graph data structures. This module offers various submodules and classes to create,
-modify, and query these records. Here's a list of all it's submodules:
+modify, and query these records. Here's a list of all its submodules:
 
 ```{eval-rst}
 .. autosummary::

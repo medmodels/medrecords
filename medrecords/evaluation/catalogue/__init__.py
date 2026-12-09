@@ -1,67 +1,20 @@
-from medrecords.evaluation.catalogue.attributes import (
-    AttributeAnalytic,
-    AttributeCompleteness,
-    AttributeCounts,
-    AttributeDistribution,
-    AttributeHistogram,
-    AttributeMax,
-    AttributeMean,
-    AttributeMedian,
-    AttributeMin,
-    AttributeStd,
-    AttributeSum,
-    AttributeUniqueValues,
-    IndexType,
-)
-from medrecords.evaluation.catalogue.conclusions import (
-    AnalyticsFailed,
-    ChecksFailed,
-    ChecksRun,
+from medrecords.evaluation.catalogue.checks import (
+    AtLeast,
+    AtMost,
     FailedAnalytics,
     FailedChecks,
-    KeyedMean,
-    KeyedTable,
-    Mean,
 )
-from medrecords.evaluation.catalogue.quality import (
-    AttributeOrder,
-    AttributeRange,
-    AttributeUniqueness,
-    UnlinkedNodes,
-)
-from medrecords.evaluation.catalogue.structure import (
-    EdgesPerNode,
-    ElementCount,
-    GroupSizes,
-)
+from medrecords.evaluation.catalogue.counts import RankedCounts
+from medrecords.evaluation.catalogue.histograms import HistogramOf, SharedHistograms
+from medrecords.evaluation.catalogue.structure import GroupSizes
 
 __all__ = [
-    "AnalyticsFailed",
-    "AttributeAnalytic",
-    "AttributeCompleteness",
-    "AttributeCounts",
-    "AttributeDistribution",
-    "AttributeHistogram",
-    "AttributeMax",
-    "AttributeMean",
-    "AttributeMedian",
-    "AttributeMin",
-    "AttributeOrder",
-    "AttributeRange",
-    "AttributeStd",
-    "AttributeSum",
-    "AttributeUniqueValues",
-    "AttributeUniqueness",
-    "ChecksFailed",
-    "ChecksRun",
-    "EdgesPerNode",
-    "ElementCount",
+    "AtLeast",
+    "AtMost",
     "FailedAnalytics",
     "FailedChecks",
     "GroupSizes",
-    "IndexType",
-    "KeyedMean",
-    "KeyedTable",
-    "Mean",
-    "UnlinkedNodes",
+    "HistogramOf",
+    "RankedCounts",
+    "SharedHistograms",
 ]

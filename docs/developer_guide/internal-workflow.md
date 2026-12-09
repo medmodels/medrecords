@@ -33,7 +33,7 @@ The `.vscode/extensions.json` file includes the following extensions to enhance 
 
 **VS Code Settings:**
 
-Once you've installed the recommended extensions, consider adding the following settings to your VS Code settings file (`.vscode/settings.json`) to optimize your development workflow. These settings are provided below for your reference:
+Once you've installed the recommended extensions, consider adding the following settings to your VS Code settings file (`.vscode/settings.json`) to optimize your development workflow:
 
 ```json
 {

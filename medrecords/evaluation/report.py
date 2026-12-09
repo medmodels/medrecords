@@ -1,4 +1,4 @@
-"""The report of a run: what it found, read by name or through placements."""
+"""The report of an evaluation run: the outline with its results, and the steps."""
 
 from __future__ import annotations
 
@@ -7,31 +7,35 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Dict,
-    Iterator,
     List,
     Mapping,
     Optional,
     Sequence,
-    Tuple,
+    Set,
     Union,
 )
 
 from medrecords.evaluation._json import (
-    JsonObject,
     ReportDocument,
     copy_details,
-    encode_datetime,
+    decode_details,
     encode_details,
 )
 from medrecords.evaluation.entry import (
-    AnalyticEntry,
     Entry,
-    GroupEntry,
-    KeyedAnalyticEntry,
-    KeyedGroupEntry,
+    Failure,
+    NotComputed,
+    ResultRecord,
+    SectionEntry,
+    StepRecord,
+    _under,
+    entry_at,
 )
-from medrecords.evaluation.findings import Findings
-from medrecords.evaluation.placement import _UNKEYED
+from medrecords.evaluation.values._json import (
+    JsonObject,
+    encode_datetime,
+    encode_value,
+)
 
 if TYPE_CHECKING:
     import os
@@ -39,46 +43,127 @@ if TYPE_CHECKING:
 
     from graphrecords import Value
 
-    from medrecords.evaluation.analytic import Detail, EntryPath
-    from medrecords.evaluation.placement import AtRoot
+    from medrecords.evaluation.analytic import Detail
+    from medrecords.evaluation.values.reference import EntryPath
+
+
+def _check_paths(results: Sequence[ResultRecord]) -> None:
+    paths: Set[EntryPath] = set()
+
+    for result in results:
+        if result.path in paths:
+            msg = f"two results of the report are recorded at {result.path!r}"
+            raise ValueError(msg)
+
+        paths.add(result.path)
 
 
 class Report:
-    """The report of one run: the entries of its root group, timed."""
+    """The report of one run.
+
+    A report holds the record of every result of the evaluation, the outline
+    with an entry where a section shows a result, the steps that computed an
+    analytic, and the medrecords version of the run. Every output reads the
+    report.
+    """
 
     _name: str
+    _kind: Optional[str]
     _parameters: Dict[str, Detail]
-    _root: GroupEntry
+    _keys: List[Value]
+    _description: Optional[str]
+    _entries: List[Entry]
+    _results: List[ResultRecord]
+    _steps: List[StepRecord]
     _started_at: datetime
     _duration: timedelta
+    _version: str
 
     def __init__(
         self,
         name: str,
         description: Optional[str],
         entries: Sequence[Entry],
+        results: Sequence[ResultRecord],
+        steps: Sequence[StepRecord],
         started_at: datetime,
         duration: timedelta,
         *,
+        version: str,
+        kind: Optional[str] = None,
         parameters: Optional[Mapping[str, Detail]] = None,
+        keys: Sequence[Value] = (),
     ) -> None:
         """Initializes a report.
+
+        A ValueError is raised if two records of the report have the same path,
+        the record of a result entry is not one of the records of the report,
+        its path is not where the entry stands, or it has no result under the
+        keys of the entry.
 
         Args:
             name (str): The name of the evaluation that ran.
             description (Optional[str]): The text under the name, if any.
-            entries (Sequence[Entry]): The entries of the root group, in
-                definition order.
+            entries (Sequence[Entry]): The entries of the members of the
+                evaluation, in the order of its outline.
+            results (Sequence[ResultRecord]): The record of every result of the
+                evaluation, in the order of its outline.
+            steps (Sequence[StepRecord]): The steps of the evaluation that
+                compute an analytic, every step after the steps it reads.
             started_at (datetime): When the run started.
             duration (timedelta): How long the run took.
+            version (str): The medrecords version of the run.
+            kind (Optional[str]): The kind of report, which an output shows
+                above the name, or None for none. Defaults to None.
             parameters (Optional[Mapping[str, Detail]]): What the evaluation was
                 configured with. Defaults to None.
+            keys (Sequence[Value]): The keys that name the same series in every
+                result, in the order an output gives them its colours. Defaults
+                to no keys.
         """
         self._name = name
+        self._kind = kind
         self._parameters = {} if parameters is None else copy_details(parameters)
-        self._root = GroupEntry(name, name, description, None, entries)
+        self._keys = list(keys)
+        self._description = description
+        self._entries = list(entries)
+        self._results = list(results)
+        self._steps = list(steps)
         self._started_at = started_at
         self._duration = duration
+        self._version = version
+
+        _check_paths(self._results)
+        self._check_records(self._entries, (), of_key=False)
+
+    def _check_records(
+        self, entries: Sequence[Entry], path: EntryPath, *, of_key: bool
+    ) -> None:
+        for entry in entries:
+            if isinstance(entry, SectionEntry):
+                inside = path if of_key else (*path, entry.name)
+                self._check_records(entry.entries, inside, of_key=entry.by_key)
+                continue
+
+            record = entry.record
+
+            if not any(record is result for result in self._results):
+                msg = f"the record of {entry!r} is not one of the report"
+                raise ValueError(msg)
+
+            place = (*path, entry.name)
+
+            if record.path != place:
+                msg = (
+                    f"{entry!r} stands at {place!r}, but its record at {record.path!r}"
+                )
+                raise ValueError(msg)
+
+            try:
+                _under(record.result, entry.keys)
+            except KeyError as error:
+                msg = f"{entry!r} shows no part of its record: {error.args[0]}"
+                raise ValueError(msg) from error
 
     @classmethod
     def from_json(cls, path: Union[str, os.PathLike[str]]) -> Report:
@@ -88,22 +173,55 @@ class Report:
             path (Union[str, os.PathLike[str]]): The path of the file to read.
 
         Returns:
-            Report: The report the file holds.
+            Report: The report stored in the file.
         """
-        content = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls._from_document(JsonObject(content, "report"))
+        return cls.from_json_string(Path(path).read_text(encoding="utf-8"))
+
+    @classmethod
+    def from_json_string(cls, text: str) -> Report:
+        """Reads a report from JSON text given by to_json_string.
+
+        Args:
+            text (str): The JSON text.
+
+        Returns:
+            Report: The report the text holds.
+        """
+        return cls._from_document(JsonObject(json.loads(text), "report"))
 
     @classmethod
     def _from_document(cls, document: JsonObject) -> Report:
+        results = [
+            ResultRecord._from_document(
+                JsonObject(result, f"{document.path}.results[{index}]")
+            )
+            for index, result in enumerate(document.sequence("results"))
+        ]
+        _check_paths(results)
+        records = {result.path: result for result in results}
+
         return cls(
             document.string("name"),
             document.optional_string("description"),
-            GroupEntry._entries_from_document(document),
+            SectionEntry._entries_from_document(document, records, (), by_key=False),
+            results,
+            [
+                StepRecord._from_document(
+                    JsonObject(step, f"{document.path}.steps[{index}]")
+                )
+                for index, step in enumerate(document.sequence("steps"))
+            ],
             JsonObject._decoded_datetime(document.document("started_at")),
             JsonObject._decoded_duration(
                 document.number("duration"), "report.duration"
             ),
-            parameters=document._details("parameters"),
+            version=document.string("medrecords"),
+            kind=document.optional_string("kind"),
+            parameters=decode_details(document, "parameters"),
+            keys=[
+                JsonObject._decoded_value(key, f"{document.path}.keys[{index}]")
+                for index, key in enumerate(document.sequence("keys"))
+            ],
         )
 
     def to_json(self, path: Union[str, os.PathLike[str]]) -> None:
@@ -112,18 +230,28 @@ class Report:
         Args:
             path (Union[str, os.PathLike[str]]): The path of the file to write.
         """
-        Path(path).write_text(self._to_json(), encoding="utf-8")
+        Path(path).write_text(self.to_json_string(), encoding="utf-8")
 
-    def _to_json(self) -> str:
+    def to_json_string(self) -> str:
+        """Gives the report as JSON text.
+
+        Returns:
+            str: The JSON text, which from_json_string reads back.
+        """
         return json.dumps(self._to_document(), indent=2, allow_nan=False)
 
     def _to_document(self) -> ReportDocument:
         return {
+            "medrecords": self._version,
             "name": self.name,
+            "kind": self._kind,
             "description": self.description,
             "parameters": encode_details(self._parameters),
+            "keys": [encode_value(key) for key in self._keys],
             "started_at": encode_datetime(self._started_at),
             "duration": self._duration.total_seconds(),
+            "steps": [step._to_document() for step in self._steps],
+            "results": [result._to_document() for result in self._results],
             "entries": [entry._to_document() for entry in self.entries],
         }
 
@@ -137,13 +265,22 @@ class Report:
         return self._name
 
     @property
+    def kind(self) -> Optional[str]:
+        """The kind of report.
+
+        Returns:
+            Optional[str]: The kind, or None for none.
+        """
+        return self._kind
+
+    @property
     def description(self) -> Optional[str]:
         """The text under the name of the report.
 
         Returns:
             Optional[str]: The description, or None for none.
         """
-        return self._root.description
+        return self._description
 
     @property
     def parameters(self) -> Dict[str, Detail]:
@@ -155,20 +292,51 @@ class Report:
         return copy_details(self._parameters)
 
     @property
-    def entries(self) -> List[Entry]:
-        """The entries of the root group.
+    def keys(self) -> List[Value]:
+        """The keys that name the same series in every result.
 
         Returns:
-            List[Entry]: The entries, in definition order.
+            List[Value]: The keys, in the order of the colours.
         """
-        return self._root.entries
+        return list(self._keys)
+
+    @property
+    def entries(self) -> List[Entry]:
+        """The entries of the members of the evaluation.
+
+        Returns:
+            List[Entry]: The entries, in the order of the outline.
+        """
+        return list(self._entries)
+
+    @property
+    def results(self) -> List[ResultRecord]:
+        """The record of every result of the evaluation.
+
+        Returns:
+            List[ResultRecord]: The records, in the order of the outline. The
+                entries of a result hold its record.
+        """
+        return list(self._results)
+
+    @property
+    def steps(self) -> List[StepRecord]:
+        """The steps of the evaluation that compute an analytic.
+
+        Returns:
+            List[StepRecord]: The steps, every step after the steps it reads. A
+                result and the cause of a result without a value name a step by
+                its position here.
+        """
+        return list(self._steps)
 
     @property
     def started_at(self) -> datetime:
         """When the run started.
 
         Returns:
-            datetime: The start of the run, in UTC when a run recorded it.
+            datetime: The start of the run, in local time with its offset from
+                UTC when a run recorded it.
         """
         return self._started_at
 
@@ -177,86 +345,48 @@ class Report:
         """How long the run took.
 
         Returns:
-            timedelta: From the start of the run to the end of its last entry.
+            timedelta: From the start of the run to the end of its last step.
         """
         return self._duration
 
-    def group(self, name: Value) -> GroupEntry:
-        """Reads a group of the root group by name.
-
-        Args:
-            name (Value): The name the group was added under.
-
-        Returns:
-            GroupEntry: The entry of the group.
-        """
-        return self._root.group(name)
-
-    def analytic(self, name: Value) -> AnalyticEntry:
-        """Reads an analytic of the root group by name.
-
-        Args:
-            name (Value): The name the analytic was added under.
-
-        Returns:
-            AnalyticEntry: The entry of the analytic.
-        """
-        return self._root.analytic(name)
-
-    def analytics(self) -> Iterator[Tuple[EntryPath, AnalyticEntry]]:
-        """Walks every analytic of the report computed once, depth first.
-
-        Analytics computed across keys are reached through keyed_analytics.
-
-        Returns:
-            Iterator[Tuple[EntryPath, AnalyticEntry]]: The path from the root to
-                every analytic, and its entry, in definition order.
-        """
-        return self._root.analytics()
-
-    def keyed_group(self, name: Value) -> KeyedGroupEntry:
-        """Reads a group run across keyed inputs of the root group by name.
-
-        Args:
-            name (Value): The name the group was added under.
-
-        Returns:
-            KeyedGroupEntry: The entry of the group.
-        """
-        return self._root.keyed_group(name)
-
-    def keyed_analytic(self, name: Value) -> KeyedAnalyticEntry:
-        """Reads an analytic run across keyed inputs of the root group by name.
-
-        Args:
-            name (Value): The name the analytic was added under.
-
-        Returns:
-            KeyedAnalyticEntry: The entry of the analytic.
-        """
-        return self._root.keyed_analytic(name)
-
-    def keyed_analytics(self) -> Iterator[Tuple[EntryPath, KeyedAnalyticEntry]]:
-        """Walks every analytic run across keyed inputs of the report, depth first.
-
-        Returns:
-            Iterator[Tuple[EntryPath, KeyedAnalyticEntry]]: The path from the
-                root to every such analytic, and its entry, in definition order.
-        """
-        return self._root.keyed_analytics()
-
     @property
-    def findings(self) -> Findings[AtRoot]:
-        """The findings of the report, read through the evaluation's placements.
-
-        A report answers to placements by their names, since it does not hold
-        the evaluation that made them; a placement from another evaluation with
-        the same names reads the same entry.
+    def version(self) -> str:
+        """The medrecords version of the run.
 
         Returns:
-            Findings[AtRoot]: The findings of the root group.
+            str: The version.
         """
-        return Findings(self._root.entries, None, _UNKEYED, ())
+        return self._version
+
+    def entry(self, name: Value, *path: Value) -> Entry:
+        """Reads an entry of the report by the names that lead to it.
+
+        In a section by key, the name of the section of a key is the key. The
+        sections of the keys, and the entries of any section, are listed by the
+        entries of its entry. A KeyError is raised if a name on the path names no
+        entry.
+
+        Args:
+            name (Value): The name of a member of the evaluation.
+            *path (Value): The names from that member down to the entry.
+
+        Returns:
+            Entry: The entry.
+        """
+        return entry_at(self._entries, name, *path)
+
+    def failure(self, cause: NotComputed) -> Failure:
+        """Reads the failure that left a result without a value.
+
+        A ValueError is raised if the report holds no such failure.
+
+        Args:
+            cause (NotComputed): The cause a result of this report names.
+
+        Returns:
+            Failure: What the step raised.
+        """
+        return self._steps[cause.step].failure(cause.keys)
 
     def __eq__(self, other: object) -> bool:
         """Compares the Report with another one by its contents.
@@ -265,23 +395,30 @@ class Report:
             other (object): The object to compare against.
 
         Returns:
-            bool: True if both hold the same entries, parameters, start
-                and duration, otherwise False.
+            bool: True if both have the same name, description, entries, results, kind,
+                parameters, keys and version, and steps that differ at most in
+                how long they took. When a run started and how long it took is
+                not compared.
         """
         if not isinstance(other, Report):
             return NotImplemented
 
         return (
-            self._root == other._root
+            self._name == other._name
+            and self._description == other._description
+            and self._entries == other._entries
+            and self._results == other._results
+            and self._steps == other._steps
+            and self._kind == other._kind
             and self._parameters == other._parameters
-            and self._started_at == other._started_at
-            and self._duration == other._duration
+            and self._keys == other._keys
+            and self._version == other._version
         )
 
     def __repr__(self) -> str:
         """Returns the string representation of the Report.
 
         Returns:
-            str: The name and the number of entries the report holds.
+            str: The name and the number of entries in the report.
         """
         return f"Report({self.name!r}, entries={len(self.entries)})"

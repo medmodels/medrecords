@@ -1,468 +1,934 @@
-"""The run computing every entry of a group in order."""
+"""Planning and running the computation of steps."""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from enum import Enum, auto
+from itertools import starmap
 from time import perf_counter
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
+    FrozenSet,
     List,
     Mapping,
     Optional,
-    Tuple,
+    Sequence,
+    Set,
     TypeAlias,
     TypedDict,
+    TypeVar,
     Union,
 )
 
-from graphrecords import QueryError
-
-from medrecords.evaluation.entry import (
-    AnalyticEntry,
-    DerivationEntry,
-    Failure,
-    GroupEntry,
-    KeyedAnalyticEntry,
-    KeyedResult,
-)
-from medrecords.evaluation.report import Report
+from medrecords.evaluation.entry import Failure, NotComputed, StepRecord, StepRun
 
 if TYPE_CHECKING:
     from graphrecords import Value
+    from typing_extensions import Never
 
-    from medrecords.evaluation.analytic import (
-        Analytic,
-        Derivation,
-        DerivedType,
-        Detail,
-        EntryPath,
-        InputsType,
-        ReportValue,
-    )
-    from medrecords.evaluation.group import EvaluationGroup
+    from medrecords.evaluation.analytic import Analytic, Detail
+    from medrecords.evaluation.by_key import ByKey
+    from medrecords.evaluation.entry import Keys
+    from medrecords.evaluation.outline import Outline
+    from medrecords.evaluation.step import Step
+
+
+ValueType = TypeVar("ValueType")
+
+SourceType = TypeVar("SourceType")
+
+KeyType = TypeVar("KeyType", bound="Value")
+
+#: A type alias for a value a run holds between the step that computed it and
+#: the steps that read it. A run holds the values of steps of every type in one
+#: place, so the type of a value is known only to the step that asks for it.
+Held: TypeAlias = Any
 
 
 class OnFailure(Enum):
-    """Enumeration of what a run does when an analytic or a derivation fails."""
+    """Enumeration of what a run does when an analytic fails."""
 
     Record = auto()
     Raise = auto()
 
 
 class ProgressArguments(TypedDict):
-    """Arguments for progress handling functions, filled after every analytic run.
+    """Arguments passed to the progress handler.
 
-    An analytic run across keyed inputs reports once per key, with the keyed
-    result as what finished.
+    The handler is called after every computation of an analytic: once for an
+    analytic outside every each, and once per key for one inside, with the keys
+    it was computed under. The finished step is given as the report records it,
+    with the one run that just ended. When the run ends, the handler is called
+    once more for every analytic that never ran, because a step it reads had no
+    value or an each it is inside had no keys, with no run and no keys. The
+    counts are in analytics: for how many the handler has been called so far,
+    and how many there are, so that the last call has both equal.
     """
 
-    path: EntryPath
-    finished: Union[AnalyticEntry, KeyedResult]
+    finished: StepRecord
+    keys: Keys
     completed: int
+    total: int
 
 
-#: A type alias for a handling function called after every analytic finishes.
+#: A type alias for a handling function called after every computed analytic.
 ProgressHandler: TypeAlias = Callable[[ProgressArguments], None]
 
 
-class Run:
-    """One run of an evaluation group, computing every analytic in turn."""
+class NoValueError(Exception):
+    """Raised inside a run when a step reads a step that has no value."""
 
-    _on_failure: OnFailure
-    _on_progress: Optional[ProgressHandler]
-    _completed: int
+    cause: NotComputed
+
+    def __init__(self, cause: NotComputed) -> None:
+        """Initializes the error.
+
+        Args:
+            cause (NotComputed): The computation that failed.
+        """
+        super().__init__()
+
+        self.cause = cause
+
+
+class Partial:
+    """The outcome of an each in which at least one key has no value.
+
+    The keys are those of the value by key the each was computed over, whose type
+    only the steps that read the each know.
+    """
+
+    outcomes: Mapping[Held, object]
+
+    def __init__(self, outcomes: Mapping[Held, object]) -> None:
+        """Initializes a partial outcome.
+
+        Args:
+            outcomes (Mapping[Held, object]): The outcome by key: a value, the
+                cause it has none, or a partial outcome of an each inside.
+        """
+        self.outcomes = outcomes
+
+
+def cause_of(outcome: Union[NotComputed, Partial]) -> NotComputed:
+    """Finds why an outcome is not a whole value.
+
+    Args:
+        outcome (Union[NotComputed, Partial]): The outcome of a step that has
+            no value, or not for every key.
+
+    Returns:
+        NotComputed: The cause, which for a partial outcome is the first one in
+            the order of its keys.
+    """
+    if isinstance(outcome, NotComputed):
+        return outcome
+
+    return next(
+        cause_of(inner)
+        for inner in outcome.outcomes.values()
+        if isinstance(inner, (NotComputed, Partial))
+    )
+
+
+class Plan:
+    """What computing a set of steps takes, worked out before anything runs.
+
+    Every step registers itself through one of the methods reads, analytic,
+    each, item and inputs, which is how the plan learns the steps a step reads
+    and the steps whose analytics made its value.
+    """
+
+    _inputs: Step[object]
+    _targets: List[Step[object]]
+    _reads: Dict[Step[object], List[Step[object]]]
+    _enclosing_items: Dict[Step[object], FrozenSet[Step[object]]]
+    _made_from: Dict[Step[object], List[Step[object]]]
+    _analytics: Dict[Step[object], Analytic[Never, object]]
+    _other_inputs: bool
+    _steps: List[Step[object]]
+    _sources: Dict[Step[object], List[Step[object]]]
+    _readers: Dict[Step[object], List[Step[object]]]
 
     def __init__(
-        self, on_failure: OnFailure, on_progress: Optional[ProgressHandler]
+        self, inputs: Step[object], targets: Mapping[Step[object], str]
     ) -> None:
-        """Initializes a run.
+        """Plans the computation of steps.
 
         Args:
-            on_failure (OnFailure): Whether a failing analytic or derivation is
-                recorded or ends the run.
-            on_progress (Optional[ProgressHandler]): Called after every analytic
-                finishes. An exception it raises ends the run, whatever the
-                failure policy is.
+            inputs (Step[object]): The step that stands for the value the steps are
+                computed on.
+            targets (Mapping[Step[object], str]): The steps whose values are
+                wanted, each with where it is used, which an error names.
+
+        Raises:
+            ValueError: If a step comes from other inputs, or a step made inside
+                an each is used outside it.
         """
+        self._inputs = inputs
+        self._targets = list(targets)
+        self._reads = {}
+        self._enclosing_items = {}
+        self._made_from = {}
+        self._analytics = {}
+        self._other_inputs = False
+        self._steps = []
+
+        for target, place in targets.items():
+            enclosing_items = self._need(target)
+
+            if self._other_inputs:
+                msg = f"{place} comes from other inputs than the ones it is computed on"
+                raise ValueError(msg)
+
+            if enclosing_items:
+                msg = f"{place} reads a step made inside an each outside it"
+                raise ValueError(msg)
+
+        self._sources = {step: self._outer_sources(step) for step in self._steps}
+        self._readers = {step: [] for step in self._steps}
+
+        for step in self._steps:
+            for source in self._sources[step]:
+                self._readers[source].append(step)
+
+    def _need(self, step: Step[object]) -> FrozenSet[Step[object]]:
+        if step not in self._enclosing_items:
+            step._plan(self)
+
+        return self._enclosing_items[step]
+
+    def _outer_sources(self, step: Step[object]) -> List[Step[object]]:
+        found: Dict[Step[object], None] = {}
+
+        for source in self._reads[step]:
+            if self._enclosing_items[source]:
+                found.update(dict.fromkeys(self._outer_sources(source)))
+            else:
+                found[source] = None
+
+        return list(found)
+
+    def reads(
+        self,
+        step: Step[object],
+        sources: Sequence[Step[object]],
+        made_from: Optional[Sequence[Step[object]]] = None,
+    ) -> None:
+        """Registers a step that reads other steps.
+
+        Args:
+            step (Step[object]): The step.
+            sources (Sequence[Step[object]]): The steps it reads.
+            made_from (Optional[Sequence[Step[object]]]): The steps whose
+                analytics made the value of the step, or None if they are the
+                ones that made the values of the steps it reads. Defaults to
+                None.
+        """
+        enclosing_items: FrozenSet[Step[object]] = frozenset().union(
+            *(self._need(source) for source in sources)
+        )
+        made = (
+            [found for source in sources for found in self._made_from[source]]
+            if made_from is None
+            else made_from
+        )
+
+        self._register(step, sources, enclosing_items, made)
+
+    def analytic(
+        self,
+        step: Step[object],
+        analytic: Analytic[Never, object],
+        source: Step[object],
+    ) -> None:
+        """Registers a step that computes an analytic on the value of a step.
+
+        Args:
+            step (Step[object]): The step.
+            analytic (Analytic[Never, object]): The analytic it computes.
+            source (Step[object]): The step whose value the analytic is computed on.
+        """
+        enclosing_items = self._need(source)
+        self._analytics[step] = analytic
+
+        self._register(step, [source], enclosing_items, [step])
+
+    def each(
+        self,
+        step: Step[object],
+        source: Step[object],
+        item: Step[object],
+        body: Step[object],
+    ) -> None:
+        """Registers a step that computes a step for every key of a value by key.
+
+        Args:
+            step (Step[object]): The step.
+            source (Step[object]): The step that gives the value by key.
+            item (Step[object]): The step that stands for the value of one key.
+            body (Step[object]): The step computed for every key.
+        """
+        source_items = self._need(source)
+        self._made_from[item] = self._made_from[source]
+        enclosing_items = (source_items | self._need(body)) - {item}
+
+        self._register(step, [source, body], enclosing_items, self._made_from[body])
+
+    def item(self, step: Step[object]) -> None:
+        """Registers the step that stands for the value of one key in an each.
+
+        Its value is made by the analytics that made the value by key of the each,
+        which the each registers before the step.
+
+        Args:
+            step (Step[object]): The step.
+        """
+        self._register(step, [], frozenset([step]), self._made_from.get(step, []))
+
+    def inputs(self, step: Step[object]) -> None:
+        """Registers a step that stands for the value steps are computed on.
+
+        Args:
+            step (Step[object]): The step.
+        """
+        if step is not self._inputs:
+            self._other_inputs = True
+
+        self._register(step, [], frozenset(), [])
+
+    def _register(
+        self,
+        step: Step[object],
+        reads: Sequence[Step[object]],
+        enclosing_items: FrozenSet[Step[object]],
+        made_from: Sequence[Step[object]],
+    ) -> None:
+        self._reads[step] = list(reads)
+        self._enclosing_items[step] = enclosing_items
+        self._made_from[step] = list(dict.fromkeys(made_from))
+
+        if not enclosing_items:
+            self._steps.append(step)
+
+    @property
+    def targets(self) -> List[Step[object]]:
+        """The steps whose values are wanted.
+
+        Returns:
+            List[Step[object]]: The steps, each once.
+        """
+        return list(self._targets)
+
+    @property
+    def registered(self) -> List[Step[object]]:
+        """Every step of the plan, inside an each or not.
+
+        Returns:
+            List[Step[object]]: The steps, every step after the steps it reads.
+        """
+        return list(self._reads)
+
+    @property
+    def steps(self) -> List[Step[object]]:
+        """The steps computed once in a run, every step after the steps it reads.
+
+        A step inside an each is not among them: it is computed for every key
+        as part of the each.
+
+        Returns:
+            List[Step[object]]: The steps.
+        """
+        return list(self._steps)
+
+    @property
+    def analytics(self) -> List[Step[object]]:
+        """The steps that compute an analytic, inside an each or not.
+
+        Returns:
+            List[Step[object]]: The steps, every step after the steps it reads. The
+                position of a step is its index in the report.
+        """
+        return list(self._analytics)
+
+    def analytic_of(self, step: Step[object]) -> Analytic[Never, object]:
+        """Gives the analytic a step computes.
+
+        Args:
+            step (Step[object]): One of the steps that compute an analytic.
+
+        Returns:
+            Analytic[Never, object]: The analytic.
+        """
+        return self._analytics[step]
+
+    def made_from(self, step: Step[object]) -> List[Step[object]]:
+        """Finds the steps whose analytics made the value of a step.
+
+        Args:
+            step (Step[object]): The step.
+
+        Returns:
+            List[Step[object]]: The step itself if it computes an analytic; for
+                a step that passes values on or joins them, the steps that made
+                those values; none for a given value or what went wrong.
+        """
+        return list(self._made_from[step])
+
+    def computed_from(self, step: Step[object]) -> List[Step[object]]:
+        """Finds the steps whose analytics made the value an analytic is computed on.
+
+        Args:
+            step (Step[object]): One of the steps that compute an analytic.
+
+        Returns:
+            List[Step[object]]: The steps that made the value of the step it reads.
+        """
+        return self.made_from(self._reads[step][0])
+
+    def enclosing_items(self, step: Step[object]) -> FrozenSet[Step[object]]:
+        """Gives the eaches a step is inside of.
+
+        Args:
+            step (Step[object]): The step.
+
+        Returns:
+            FrozenSet[Step[object]]: The item steps of those eaches; empty for a
+                step computed once in a run.
+        """
+        return self._enclosing_items[step]
+
+    def sources(self, step: Step[object]) -> List[Step[object]]:
+        """Lists the steps computed once in a run that a step reads.
+
+        What a step reads inside an each counts as read by the each.
+
+        Args:
+            step (Step[object]): A step computed once in a run.
+
+        Returns:
+            List[Step[object]]: The steps, each once.
+        """
+        return list(self._sources[step])
+
+    def readers(self, step: Step[object]) -> List[Step[object]]:
+        """Lists the steps computed once in a run that read a step.
+
+        Args:
+            step (Step[object]): A step computed once in a run.
+
+        Returns:
+            List[Step[object]]: The steps, in the order they are planned.
+        """
+        return list(self._readers[step])
+
+
+class PlannedStep:
+    """What is known of a step that computes an analytic before it runs."""
+
+    name: str
+    parameters: Dict[str, Detail]
+    inputs: List[int]
+    error: Optional[Exception]
+
+    def __init__(self, analytic: Analytic[Never, object], inputs: List[int]) -> None:
+        """Asks an analytic for its name and parameters.
+
+        If asking for the parameters raises, the exception is kept as the
+        failure of every computation of the analytic.
+
+        Args:
+            analytic (Analytic[Never, object]): The analytic.
+            inputs (List[int]): The indices of the steps whose analytics made the
+                value it is computed on.
+        """
+        self.name = analytic.name
+        self.parameters = {}
+        self.inputs = inputs
+        self.error = None
+
+        try:
+            self.parameters = dict(analytic.parameters())
+        except Exception as error:
+            self.error = error
+
+
+class Run:
+    """One run of a plan on a value.
+
+    The order of computation follows the dependencies: after a step is
+    computed, the steps that read it are computed next, as far as their other
+    sources are there. The outcome of a step is dropped when the last step that
+    reads it has run; the outcome of a target is kept.
+    """
+
+    _plan: Plan
+    _inputs: Held
+    _on_failure: OnFailure
+    _on_progress: Optional[ProgressHandler]
+    _outline: Optional[Outline]
+    _indices: Dict[Step[object], int]
+    _planned: List[PlannedStep]
+    _runs: List[List[StepRun]]
+    _outcomes: Dict[Step[object], Held]
+    _kept: Dict[Step[object], Held]
+    _keep_exceptions: bool
+    _exceptions: Dict[NotComputed, Exception]
+    _progressed: Set[int]
+
+    def __init__(
+        self,
+        plan: Plan,
+        inputs: Held,
+        on_failure: OnFailure,
+        on_progress: Optional[ProgressHandler] = None,
+        outline: Optional[Outline] = None,
+        *,
+        keep_exceptions: bool = False,
+    ) -> None:
+        """Runs a plan.
+
+        Args:
+            plan (Plan): The plan to run.
+            inputs (Held): The value the steps are computed on.
+            on_failure (OnFailure): Whether a failing analytic is recorded or
+                ends the run.
+            on_progress (Optional[ProgressHandler]): Called after every computed
+                analytic. An exception it raises ends the run, whatever the
+                failure policy is. Defaults to None.
+            outline (Optional[Outline]): The outline the steps are reported in,
+                or None for steps computed outside an evaluation. Defaults to
+                None.
+            keep_exceptions (bool): Whether to keep what every failed analytic
+                raised, to be raised again by exception. The exception holds
+                the values the analytic was computed on, so these are not
+                dropped. Defaults to False.
+        """
+        self._plan = plan
+        self._inputs = inputs
         self._on_failure = on_failure
         self._on_progress = on_progress
-        self._completed = 0
-
-    def report(
-        self,
-        name: str,
-        description: Optional[str],
-        parameters: Mapping[str, Detail],
-        group: EvaluationGroup[InputsType],
-        inputs: InputsType,
-    ) -> Report:
-        """Runs a group and collects its report.
-
-        The group's analytics and nested groups run in definition order and
-        its conclusions after them.
-
-        Args:
-            name (str): The name of the evaluation; the name of the report.
-            description (Optional[str]): The text under the name of the report.
-            parameters (Mapping[str, Detail]): What the evaluation was
-                configured with.
-            group (EvaluationGroup[InputsType]): The group to run.
-            inputs (InputsType): What the analytics run on.
-
-        Returns:
-            Report: The report of the run.
-        """
-        started_at = datetime.now(timezone.utc)
-        clock = perf_counter()
-        root = GroupEntry(name, name, description, None, [])
-        filled = group._filled(self, inputs, (), root)
-
-        return Report(
-            name,
-            description,
-            filled.entries,
-            started_at,
-            timedelta(seconds=perf_counter() - clock),
-            parameters=parameters,
-        )
-
-    def _analytic(
-        self,
-        analytic: Analytic[InputsType, ReportValue],
-        inputs: InputsType,
-        path: EntryPath,
-        title: Optional[str],
-        description: Optional[str],
-    ) -> AnalyticEntry:
-        """Computes an analytic, times it, and records what it reported.
-
-        Args:
-            analytic (Analytic[InputsType, ReportValue]): The analytic to compute.
-            inputs (InputsType): What the analytic runs on.
-            path (EntryPath): The names from the root to the analytic.
-            title (Optional[str]): The heading the analytic was placed under, or
-                None for the one the analytic gives itself.
-            description (Optional[str]): The text the analytic was placed with,
-                or None for the one the analytic gives itself.
-
-        Returns:
-            AnalyticEntry: The entry of the analytic.
-        """
-        name = path[-1]
-        title, description, parameters, setup_error = self._described(
-            analytic, name, title, description
-        )
-
-        if setup_error is None:
-            result, error, duration = self._computed(analytic, inputs)
-        else:
-            result, error, duration = (
-                Failure._from_exception(setup_error),
-                setup_error,
-                timedelta(),
+        self._outline = outline
+        self._indices = {step: index for index, step in enumerate(plan.analytics)}
+        self._planned = [
+            PlannedStep(
+                plan.analytic_of(step),
+                [self._indices[source] for source in plan.computed_from(step)],
             )
+            for step in self._indices
+        ]
+        self._runs = [[] for _ in self._indices]
+        self._outcomes = {}
+        self._kept = {}
+        self._keep_exceptions = keep_exceptions
+        self._exceptions = {}
+        self._progressed = set()
 
-        entry = AnalyticEntry(name, title, description, parameters, duration, result)
+        self._compute_targets()
 
-        self._progress(path, entry)
+    def _compute_targets(self) -> None:
+        plan = self._plan
+        root = Scope(self, self._outcomes)
+        targets = set(plan.targets)
+        computed: Set[Step[object]] = set()
+        readers_left = {step: len(plan.readers(step)) for step in plan.steps}
+        pending = list(reversed(plan.steps))
 
-        if error is not None:
-            self._fail(error)
+        while pending:
+            step = pending.pop()
+            sources = plan.sources(step)
 
-        return entry
+            if step in computed or any(source not in computed for source in sources):
+                continue
 
-    def _keyed_analytic(
+            outcome = root.outcome(step)
+            computed.add(step)
+
+            if step in targets:
+                self._kept[step] = outcome
+
+            for source in sources:
+                readers_left[source] -= 1
+
+                if readers_left[source] == 0:
+                    del self._outcomes[source]
+
+            if readers_left[step] == 0:
+                del self._outcomes[step]
+
+            pending.extend(reversed(plan.readers(step)))
+
+        for index in range(len(self._runs)):
+            if index not in self._progressed:
+                self._progress(index, [], ())
+
+    @property
+    def plan(self) -> Plan:
+        """The plan that was run.
+
+        Returns:
+            Plan: The plan.
+        """
+        return self._plan
+
+    @property
+    def inputs(self) -> Held:
+        """The value the steps are computed on.
+
+        Returns:
+            Held: The value.
+        """
+        return self._inputs
+
+    @property
+    def outline(self) -> Outline:
+        """The outline the steps are reported in.
+
+        Returns:
+            Outline: The outline.
+
+        Raises:
+            ValueError: If the steps are computed outside an evaluation.
+        """
+        if self._outline is None:
+            msg = "a step that reads an outline is computed outside an evaluation"
+            raise ValueError(msg)
+
+        return self._outline
+
+    def outcome(self, step: Step[ValueType]) -> Union[ValueType, NotComputed, Partial]:
+        """Gives the outcome of a target.
+
+        Args:
+            step (Step[ValueType]): One of the targets of the plan.
+
+        Returns:
+            Union[ValueType, NotComputed, Partial]: The value, the cause the
+                step has none, or the partial outcome of an each.
+        """
+        return self._kept[step]
+
+    def exception(self, cause: NotComputed) -> Exception:
+        """Gives what an analytic raised, if the run keeps exceptions.
+
+        Args:
+            cause (NotComputed): The computation that failed.
+
+        Returns:
+            Exception: The exception the analytic raised.
+        """
+        return self._exceptions[cause]
+
+    def made_from(self, step: Step[object]) -> List[int]:
+        """Finds the steps whose analytics made the value of a step.
+
+        Args:
+            step (Step[object]): The step.
+
+        Returns:
+            List[int]: The indices of those steps among the steps of the report:
+                one for the value of an analytic, several for a value joined of
+                several, and none for a given value.
+        """
+        return [self._indices[source] for source in self._plan.made_from(step)]
+
+    def name(self, index: int) -> str:
+        """Names a step as it is recorded.
+
+        Args:
+            index (int): The index of the step among the steps of the report.
+
+        Returns:
+            str: The name of its analytic.
+        """
+        return self._planned[index].name
+
+    def failure(self, cause: NotComputed) -> Failure:
+        """Gives the failure of the computation that left a step without a value.
+
+        Args:
+            cause (NotComputed): The computation that failed.
+
+        Returns:
+            Failure: The failure it ended with.
+        """
+        return self._step_record(cause.step, self._runs[cause.step]).failure(cause.keys)
+
+    def steps(self) -> List[StepRecord]:
+        """Records every step that computes an analytic.
+
+        Returns:
+            List[StepRecord]: The records, in the order of the plan.
+        """
+        return list(starmap(self._step_record, enumerate(self._runs)))
+
+    def _step_record(self, index: int, runs: Sequence[StepRun]) -> StepRecord:
+        planned = self._planned[index]
+
+        return StepRecord(planned.name, planned.parameters, planned.inputs, runs)
+
+    def compute(
         self,
-        analytic: Analytic[InputsType, ReportValue],
-        inputs_by_key: Mapping[Value, InputsType],
-        path: EntryPath,
-        title: Optional[str],
-        description: Optional[str],
-    ) -> KeyedAnalyticEntry:
-        """Computes an analytic under every key and records what it reported.
-
-        The title, description and parameters are resolved once; when that
-        fails, every key records the failure and nothing is computed.
+        step: Step[object],
+        analytic: Analytic[SourceType, ValueType],
+        value: SourceType,
+        keys: Keys,
+    ) -> ValueType:
+        """Computes the analytic of a step, times it and records the run.
 
         Args:
-            analytic (Analytic[InputsType, ReportValue]): The analytic to compute.
-            inputs_by_key (Mapping[Value, InputsType]): What the analytic runs
-                on, by key.
-            path (EntryPath): The names from the root to the analytic.
-            title (Optional[str]): The heading the analytic was placed under, or
-                None for the one the analytic gives itself.
-            description (Optional[str]): The text the analytic was placed with,
-                or None for the one the analytic gives itself.
+            step (Step[object]): The step.
+            analytic (Analytic[SourceType, ValueType]): The analytic of the step.
+            value (SourceType): The value the analytic is computed on.
+            keys (Keys): The keys of the eaches the step is computed under.
 
         Returns:
-            KeyedAnalyticEntry: The entry of the analytic.
+            ValueType: The computed value.
+
+        Raises:
+            NoValueError: If the analytic fails and failures are recorded.
         """
-        name = path[-1]
-        title, description, parameters, setup_error = self._described(
-            analytic, name, title, description
-        )
-        results: List[KeyedResult] = []
-
-        for key, inputs in inputs_by_key.items():
-            if setup_error is None:
-                results.append(self._keyed_result(analytic, key, inputs, path))
-            else:
-                keyed = KeyedResult(
-                    key, timedelta(), Failure._from_exception(setup_error)
-                )
-                results.append(keyed)
-                self._progress(path, keyed)
-
-        if setup_error is not None:
-            self._fail(setup_error)
-
-        return KeyedAnalyticEntry(name, title, description, parameters, results)
-
-    def _keyed_result(
-        self,
-        analytic: Analytic[InputsType, ReportValue],
-        key: Value,
-        inputs: InputsType,
-        path: EntryPath,
-    ) -> KeyedResult:
-        result, error, duration = self._computed(analytic, inputs)
-        keyed = KeyedResult(key, duration, result)
-
-        self._progress(path, keyed)
-
-        if error is not None:
-            self._fail(error)
-
-        return keyed
-
-    @staticmethod
-    def _described(
-        analytic: Analytic[InputsType, ReportValue],
-        name: Value,
-        title: Optional[str],
-        description: Optional[str],
-    ) -> Tuple[str, Optional[str], Dict[str, Detail], Optional[Exception]]:
-        """Resolves the heading, text and parameters an analytic is recorded with.
-
-        Args:
-            analytic (Analytic[InputsType, ReportValue]): The analytic.
-            name (Value): The name the analytic was placed under.
-            title (Optional[str]): The heading it was placed under, or None for
-                the one the analytic gives itself.
-            description (Optional[str]): The text it was placed with, or None
-                for the one the analytic gives itself.
-
-        Returns:
-            Tuple[str, Optional[str], Dict[str, Detail], Optional[Exception]]:
-                The heading, the text, the parameters, and the exception the
-                analytic raised while giving them, or None.
-        """
-        try:
-            title = title or analytic.title() or str(name)
-            description = description or analytic.description() or None
-            parameters = dict(analytic.parameters())
-        except Exception as error:
-            return title or str(name), description, {}, error
-
-        return title, description, parameters, None
-
-    @staticmethod
-    def _computed(
-        analytic: Analytic[InputsType, ReportValue], inputs: InputsType
-    ) -> Tuple[Union[ReportValue, Failure], Optional[Exception], timedelta]:
-        """Computes an analytic and times it.
-
-        A failure the query engine hands back in band counts as a failure like
-        an exception.
-
-        Args:
-            analytic (Analytic[InputsType, ReportValue]): The analytic to compute.
-            inputs (InputsType): What the analytic runs on.
-
-        Returns:
-            Tuple[Union[ReportValue, Failure], Optional[Exception], timedelta]:
-                The result or the recorded failure, the exception behind a
-                failure or None, and how long the computation took.
-        """
+        index = self._indices[step]
+        error = self._planned[index].error
         started = perf_counter()
 
-        try:
-            computed = analytic.compute(inputs)
-        except Exception as error:
-            duration = timedelta(seconds=perf_counter() - started)
-            return Failure._from_exception(error), error, duration
+        if error is None:
+            try:
+                computed = analytic.compute(value)
+            except Exception as raised:
+                error = raised
+            else:
+                self._ran(index, keys, started, None)
 
-        duration = timedelta(seconds=perf_counter() - started)
+                return computed
 
-        if isinstance(computed, QueryError):
-            return Failure._from_exception(computed), computed, duration
+        cause = NotComputed(index, keys)
+        self._ran(index, keys, started, Failure._from_exception(error))
 
-        return computed, None, duration
-
-    def _derivation(
-        self, derivation: Derivation[InputsType, DerivedType], inputs: InputsType
-    ) -> Tuple[DerivationEntry, Union[DerivedType, Failure]]:
-        """Runs a derivation, times it, and records what it produced.
-
-        Args:
-            derivation (Derivation[InputsType, DerivedType]): The derivation to
-                run.
-            inputs (InputsType): What the derivation runs on.
-
-        Returns:
-            Tuple[DerivationEntry, Union[DerivedType, Failure]]: The recorded
-                run, and the derived inputs, or the failure the derivation
-                ended with.
-        """
-        parameters: Dict[str, Detail] = {}
-        started: Optional[float] = None
-
-        try:
-            parameters = dict(derivation.parameters())
-            started = perf_counter()
-            derived = derivation.derive(inputs)
-            summary = dict(derivation.summarize(derived))
-        except Exception as error:
-            failure = Failure._from_exception(error)
-            duration = (
-                timedelta()
-                if started is None
-                else timedelta(seconds=perf_counter() - started)
-            )
-            self._fail(error)
-            return DerivationEntry(parameters, {}, duration, failure), failure
-
-        completed = DerivationEntry(
-            parameters, summary, timedelta(seconds=perf_counter() - started), None
-        )
-        return completed, derived
-
-    def _keyed_derivation(
-        self,
-        derivation: Derivation[InputsType, Mapping[Value, DerivedType]],
-        inputs: InputsType,
-    ) -> Tuple[
-        DerivationEntry, Union[Mapping[Value, DerivedType], Failure], Dict[Value, str]
-    ]:
-        """Runs a derivation by key and asks it for the titles of its keys.
-
-        Titles that fail fail the derivation.
-
-        Args:
-            derivation (Derivation[InputsType, Mapping[Value, DerivedType]]): The
-                derivation to run.
-            inputs (InputsType): What the derivation runs on.
-
-        Returns:
-            Tuple[DerivationEntry, Union[Mapping[Value, DerivedType], Failure],
-                Dict[Value, str]]: The recorded run, the derived inputs by key
-                or the failure the derivation ended with, and the title of every
-                key that has one.
-        """
-        recorded, derived = self._derivation(derivation, inputs)
-
-        if isinstance(derived, Failure):
-            return recorded, derived, {}
-
-        try:
-            titles = dict(derivation.titles(inputs, derived))
-        except Exception as error:
-            failure = Failure._from_exception(error)
-            self._fail(error)
-            failed = DerivationEntry(
-                recorded.parameters, {}, recorded.duration, failure
-            )
-            return failed, failure, {}
-
-        return recorded, derived, titles
-
-    def _keyed_derivations(
-        self,
-        derivation: Derivation[InputsType, Mapping[Value, DerivedType]],
-        inputs_by_key: Mapping[Value, InputsType],
-    ) -> Tuple[
-        Dict[Value, DerivationEntry],
-        Dict[Value, Mapping[Value, DerivedType]],
-        Dict[Value, str],
-    ]:
-        """Runs a derivation by key under every key and collects the titles.
-
-        A key whose derivation fails is recorded and left out of the derived
-        inputs. A child key takes the first title any key's run gives it.
-
-        Args:
-            derivation (Derivation[InputsType, Mapping[Value, DerivedType]]): The
-                derivation to run.
-            inputs_by_key (Mapping[Value, InputsType]): What the derivation runs
-                on, by key.
-
-        Returns:
-            Tuple[Dict[Value, DerivationEntry], Dict[Value, Mapping[Value,
-                DerivedType]], Dict[Value, str]]: The derivation entries by
-                key, the derived inputs of the keys that completed, and the
-                title of every child key that has one.
-        """
-        derivations: Dict[Value, DerivationEntry] = {}
-        derived: Dict[Value, Mapping[Value, DerivedType]] = {}
-        titles: Dict[Value, str] = {}
-
-        for key, inputs in inputs_by_key.items():
-            entry, inner, inner_titles = self._keyed_derivation(derivation, inputs)
-            derivations[key] = entry
-
-            if not isinstance(inner, Failure):
-                derived[key] = inner
-
-            titles = {**inner_titles, **titles}
-
-        return derivations, derived, titles
-
-    def _derivations(
-        self,
-        derivation: Derivation[InputsType, DerivedType],
-        inputs_by_key: Mapping[Value, InputsType],
-    ) -> Tuple[Dict[Value, DerivationEntry], Dict[Value, DerivedType]]:
-        """Runs a derivation under every key and records every run.
-
-        A key whose derivation fails is recorded and left out of the derived
-        inputs.
-
-        Args:
-            derivation (Derivation[InputsType, DerivedType]): The derivation to
-                run.
-            inputs_by_key (Mapping[Value, InputsType]): What the derivation runs
-                on, by key.
-
-        Returns:
-            Tuple[Dict[Value, DerivationEntry], Dict[Value, DerivedType]]: The
-                derivation entries by key, and the derived inputs of the keys
-                that completed.
-        """
-        derivations: Dict[Value, DerivationEntry] = {}
-        derived: Dict[Value, DerivedType] = {}
-
-        for key, inputs in inputs_by_key.items():
-            entry, inner = self._derivation(derivation, inputs)
-            derivations[key] = entry
-
-            if not isinstance(inner, Failure):
-                derived[key] = inner
-
-        return derivations, derived
-
-    def _progress(
-        self, path: EntryPath, finished: Union[AnalyticEntry, KeyedResult]
-    ) -> None:
-        self._completed += 1
-
-        if self._on_progress is not None:
-            self._on_progress(
-                {"path": path, "finished": finished, "completed": self._completed}
-            )
-
-    def _fail(self, error: Exception) -> None:
         if self._on_failure is OnFailure.Raise:
             raise error
+
+        if self._keep_exceptions:
+            self._exceptions[cause] = error
+
+        raise NoValueError(cause)
+
+    def _ran(
+        self, index: int, keys: Keys, started: float, failure: Optional[Failure]
+    ) -> None:
+        run = StepRun(keys, timedelta(seconds=perf_counter() - started), failure)
+        self._runs[index].append(run)
+
+        self._progress(index, [run], keys)
+
+    def _progress(self, index: int, runs: Sequence[StepRun], keys: Keys) -> None:
+        if self._on_progress is None:
+            return
+
+        self._progressed.add(index)
+
+        self._on_progress(
+            {
+                "finished": self._step_record(index, runs),
+                "keys": keys,
+                "completed": len(self._progressed),
+                "total": len(self._runs),
+            }
+        )
+
+
+class Scope:
+    """Where steps are computed: the run, or one key of an each inside it."""
+
+    _run: Run
+    _outcomes: Dict[Step[object], Held]
+    _parent: Optional[Scope]
+    _item: Optional[Step[object]]
+    _item_outcome: Held
+    _keys: Keys
+
+    def __init__(
+        self,
+        run: Run,
+        outcomes: Dict[Step[object], Held],
+        parent: Optional[Scope] = None,
+        item: Optional[Step[object]] = None,
+        item_outcome: Held = None,
+        keys: Keys = (),
+    ) -> None:
+        """Initializes a scope.
+
+        Args:
+            run (Run): The run the scope is part of.
+            outcomes (Dict[Step[object], Held]): Where the outcomes of the steps
+                computed in the scope are kept.
+            parent (Optional[Scope]): The scope around the each this scope is
+                one key of, or None for the scope of the run. Defaults to None.
+            item (Optional[Step[object]]): The step that stands for the value
+                of the key, or None for the scope of the run. Defaults to None.
+            item_outcome (Held): The outcome of the key: its value, the cause
+                it has none, or the partial outcome of an each that made it.
+                Defaults to None.
+            keys (Keys): The keys of the eaches around, from the outermost
+                inwards. Defaults to no keys.
+        """
+        self._run = run
+        self._outcomes = outcomes
+        self._parent = parent
+        self._item = item
+        self._item_outcome = item_outcome
+        self._keys = keys
+
+    @property
+    def run(self) -> Run:
+        """The run the scope is part of.
+
+        Returns:
+            Run: The run.
+        """
+        return self._run
+
+    def item(self) -> Union[Held, Partial]:
+        """Gives the outcome of the key this scope is computed for.
+
+        Returns:
+            Union[Held, Partial]: The value, or the partial outcome of an each
+                in which a key further in has no value.
+
+        Raises:
+            NoValueError: If the key has no value.
+        """
+        if isinstance(self._item_outcome, NotComputed):
+            raise NoValueError(self._item_outcome)
+
+        return self._item_outcome
+
+    def outcome(self, step: Step[ValueType]) -> Union[ValueType, NotComputed, Partial]:
+        """Gives the outcome of a step, computing it if it is not there yet.
+
+        A step is computed in the scope of the innermost each it is inside of,
+        so once for every key of that each and not once for every key of an
+        each further in.
+
+        Args:
+            step (Step[ValueType]): The step.
+
+        Returns:
+            Union[ValueType, NotComputed, Partial]: The value, the cause the
+                step has none, or the partial outcome of an each.
+        """
+        enclosing_items = self._run.plan.enclosing_items(step)
+        scope = self
+
+        while scope._parent is not None and scope._item not in enclosing_items:
+            scope = scope._parent
+
+        if step not in scope._outcomes:
+            try:
+                scope._outcomes[step] = step._compute(scope)
+            except NoValueError as error:
+                scope._outcomes[step] = error.cause
+
+        return scope._outcomes[step]
+
+    def value(self, step: Step[ValueType]) -> ValueType:
+        """Gives the value of a step.
+
+        Args:
+            step (Step[ValueType]): The step.
+
+        Returns:
+            ValueType: The value.
+
+        Raises:
+            NoValueError: If the step has no value, or not for every key.
+        """
+        outcome = self.outcome(step)
+
+        if isinstance(outcome, (NotComputed, Partial)):
+            raise NoValueError(cause_of(outcome))
+
+        return outcome
+
+    def value_or_failure(self, step: Step[ValueType]) -> Union[ValueType, Failure]:
+        """Gives the value of a step, or the failure that left it without one.
+
+        Args:
+            step (Step[ValueType]): The step.
+
+        Returns:
+            Union[ValueType, Failure]: The value or the failure.
+        """
+        outcome = self.outcome(step)
+
+        if isinstance(outcome, (NotComputed, Partial)):
+            return self._run.failure(cause_of(outcome))
+
+        return outcome
+
+    def compute(
+        self,
+        step: Step[object],
+        analytic: Analytic[SourceType, ValueType],
+        value: SourceType,
+    ) -> ValueType:
+        """Computes the analytic of a step on a value.
+
+        Args:
+            step (Step[object]): The step.
+            analytic (Analytic[SourceType, ValueType]): The analytic of the step.
+            value (SourceType): The value the analytic is computed on.
+
+        Returns:
+            ValueType: The computed value.
+        """
+        return self._run.compute(step, analytic, value, self._keys)
+
+    def each(
+        self,
+        source: Step[ByKey[KeyType, SourceType]],
+        item: Step[SourceType],
+        body: Step[ValueType],
+    ) -> Union[Mapping[KeyType, ValueType], Partial]:
+        """Computes a step for the value of every key of a value by key.
+
+        A key fails alone: the other keys keep their values. A key the value
+        by key has no value for is passed on, so that the step computed for it
+        fails with the same cause.
+
+        Args:
+            source (Step[ByKey[KeyType, SourceType]]): The step that gives the
+                value by key.
+            item (Step[SourceType]): The step that stands for the value of one
+                key.
+            body (Step[ValueType]): The step to compute for every key.
+
+        Returns:
+            Union[Mapping[KeyType, ValueType], Partial]: The values by key, or
+                a partial outcome if a key has none.
+
+        Raises:
+            NoValueError: If the value by key has no value at all.
+        """
+        keyed = self.outcome(source)
+
+        if isinstance(keyed, NotComputed):
+            raise NoValueError(keyed)
+
+        items = keyed.outcomes if isinstance(keyed, Partial) else keyed
+        outcomes = {
+            key: Scope(self._run, {}, self, item, outcome, (*self._keys, key)).outcome(
+                body
+            )
+            for key, outcome in items.items()
+        }
+        values = {
+            key: outcome
+            for key, outcome in outcomes.items()
+            if not isinstance(outcome, (NotComputed, Partial))
+        }
+
+        return values if len(values) == len(outcomes) else Partial(outcomes)
