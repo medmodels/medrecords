@@ -2,7 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.4.0] - 2026-10-26
+## \[0.5.0\] - 2026-12-09
+
+### Breaking Changes
+
+- evaluation engine (#26)
+
+### Refactoring
+
+- evaluation engine (#26)
+
+### Documentation
+
+- update README with roadmap (#24)
+
+## \[0.4.0\] - 2026-10-26
 
 ### Breaking Changes
 
@@ -12,7 +26,7 @@ All notable changes to this project will be documented in this file.
 
 - analysis report refactoring and styling adjustment (#21)
 
-## [0.3.0] - 2026-10-25
+## \[0.3.0\] - 2026-10-25
 
 ### Breaking Changes
 
@@ -22,7 +36,7 @@ All notable changes to this project will be documented in this file.
 
 - general improvement of evaluation engine (#18)
 
-## [0.2.0] - 2026-10-24
+## \[0.2.0\] - 2026-10-24
 
 ### Breaking Changes
 
@@ -32,7 +46,7 @@ All notable changes to this project will be documented in this file.
 
 - implement conclusions and comparisons in analysis engine (#15)
 
-## [0.1.0] - 2026-09-07
+## \[0.1.0\] - 2026-09-07
 
 ### Breaking Changes
 
